@@ -1,0 +1,174 @@
+/// Vein, a native database client. This file owns the window, the worker threads and every side
+/// effect; `update` decides what should happen and `draw` shows it.
+namespace vein
+
+@derive(Copy, Eq) pub enum Win { Main }
+
+bundle AppSys = { DbSys, std.sys.Env, std.sys.Fs, std.sys.Process, ui.WindowHost, ui.desktop.Host, ui.desktop.CredentialHost }
+
+/// The node each kind of focus lands on. These paths mirror the keys used in the views.
+fn focus_id(f: Focus) -> ui.Id {
+    let root = ui.key("root")
+    let app = root.child("app")
+    let tab = app.child("main").child("body").child("tab")
+    let card = root.child("sheet").child("place").child("card")
+    match f {
+        .Editor => tab.child("ed").child("editor").child("text")
+        .Grid => tab.child("grid").child("area").child("body")
+        .Cell => tab.child("grid").child("area").child("edit").child("cell")
+        .Palette => root.child("palette").child("place").child("card").child("find").child("in").child("f")
+        .FormFirst => card.child("name").child("v").child("in").child("f")
+        .Value => card.child("box").child("editor").child("text")
+        .SaveAs => card.child("name").child("f")
+        .Search => app.child("side").child("in").child("top").child("find").child("f")
+        .Filter(i) => tab.child("filters").index(i).child("val").child("in").child("f")
+    }
+}
+
+fn send(boxes: Vec<std.sync.Channel<Req>>, slot: u64, move req: Req) {
+    let _ = boxes[slot].try_send(move req)
+}
+
+/// Carries out effects, including any that carrying one out leads to.
+fn perform(mut s: State, move first: Vec<Fx>, boxes: Vec<std.sync.Channel<Req>>, handle: u64) -> bool needs { AppSys } {
+    let quit = false
+    let fx = move first
+    while fx.len() > 0 {
+        let now = std.mem.replace(mut fx, [])
+        for f in now {
+            match f {
+                .Send { slot, req } => send(boxes, slot, req.clone())
+                .Connect { slot, gen, profile, password, create } => {
+                    let pw = match password { .Some(x) => x.clone(), .None => if profile.engine is .Sqlite { "" } else { password_get(profile.id) ?? "" } }
+                    for i in 0..s.conns.len() { if s.conns[i].gen == gen { s.conns[i].password = pw.clone() } }
+                    send(boxes, slot, .Connect { gen, profile: profile.clone(), password: move pw, create })
+                }
+                .Interrupt { db } => SqliteSys.interrupt(db)
+                .Copy { text } => { let _ = ui.engine.host_clipboard_write(handle, text) }
+                .Paste { editor, w, h } => if ui.engine.host_clipboard_read(handle) is .Some(text) {
+                    update(mut s, if editor { .Editor(.Paste(text.clone()), w, h) } else { .PasteCell(text.clone()) }, mut fx)
+                }
+                .Persist => { let bad = store_saved(s.saved); if !bad.is_empty() { s.toast(bad, .Bad) } }
+                .KeepPassword { id, password } => if !password_set(id, password) { s.toast("The Keychain didn't save the password. You'll be asked again next time.", .Bad) }
+                .LoadPassword { id } => if password_get(id) is .Some(pw) { s.form.password = pw.clone() }
+                .ChooseFile { form } => {
+                    let got = try { ui.desktop.open_files(ui.desktop.OpenFileOptions { title: .Some("Open a SQLite database") })? } catch { _ => Option<Vec<str>>.None }
+                    if got is .Some(paths) { if paths.len() > 0 { if form { s.form.profile.path = paths[0].clone(); s.form.note = "" } else { open_path(mut s, paths[0], mut fx) } } }
+                }
+                .WriteFile { name, ext, text } => {
+                    let to = try { ui.desktop.save_file(ui.desktop.SaveFileOptions { title: .Some("Export"), default_name: .Some(name.clone()), allowed_extensions: [ext.clone()] })? } catch { _ => Option<str>.None }
+                    if to is .Some(path) {
+                        let bad = try { std.sys.write_text(path, text)?; "" } catch { e => "Couldn't write the file: $e" }
+                        if bad.is_empty() { s.toast("Exported to $path", .Good) } else { s.toast(bad, .Bad) }
+                    }
+                }
+                .Quit => quit = true
+            }
+        }
+    }
+    quit
+}
+
+/// One message, start to finish.
+fn step(mut s: State, move m: Msg, mut cmds: ui.Cmds<Msg>, boxes: Vec<std.sync.Channel<Req>>, replies: std.sync.Channel<Reply>, handle: u64) needs { AppSys } {
+    s.now = std.sys.Clock.now()
+    s.epoch = std.sys.Clock.wall().ns / 1_000_000_000
+    if m is .FocusNow {
+        if s.focus is .Some(f) { cmds.focus(focus_id(f)) }
+        s.focus = .None
+        return
+    }
+    let fx: Vec<Fx> = []
+    if m is .Tick { loop { match replies.try_recv() { .Ok(r) => on_reply(mut s, move r, mut fx), .Err(_) => break } } }
+    update(mut s, move m, mut fx)
+    if perform(mut s, move fx, boxes, handle) { cmds.quit() }
+    // The node to focus may only exist once this message has been drawn.
+    if s.focus is .Some(_) { cmds.send(.FocusNow) }
+}
+
+/// Runs messages without a window and waits for every answer. Used by `--shot`.
+fn settle_all(mut s: State, move list: Vec<Msg>, boxes: Vec<std.sync.Channel<Req>>, replies: std.sync.Channel<Reply>) needs { AppSys } {
+    for m in list {
+        s.now = std.sys.Clock.now()
+        s.epoch = std.sys.Clock.wall().ns / 1_000_000_000
+        let fx: Vec<Fx> = []
+        update(mut s, m.clone(), mut fx)
+        let _ = perform(mut s, move fx, boxes, 0)
+        loop {
+            let owed = s.form.testing
+            for c in s.conns { if c.queued > 0 { owed = true } }
+            if !owed { break }
+            let r = replies.recv() catch { _ => break }
+            let more: Vec<Fx> = []
+            s.now = std.sys.Clock.now()
+            on_reply(mut s, move r, mut more)
+            let _ = perform(mut s, move more, boxes, 0)
+        }
+    }
+    s.focus = .None
+}
+
+fn after(args: Vec<str>, flag: str) -> Option<str> {
+    for i in 0..args.len() { if args[i] == flag && i + 1 < args.len() { return .Some(args[i + 1].clone()) } }
+    .None
+}
+
+fn run(args: Vec<str>) -> u8 needs { AppSys, std.tasks.Tasks } {
+    let (saved, note) = load_saved()
+    let s = State { saved: move saved }
+    if !note.is_empty() { s.toast(note, .Bad) }
+    let replies = std.sync.Channel.unbounded<Reply>()
+    let sink = replies.sink()
+    let boxes = Vec.new_linear<std.sync.Channel<Req>>()
+    for _ in 0..SLOTS + 1 { boxes.push_linear(std.sync.Channel.unbounded<Req>()) }
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for i in 0..SLOTS + 1 { tasks.push_linear(fork { slot_worker(i, boxes[i], sink) }) }
+        if after(args, "--shot") is .Some(name) { for part in scenario(name) { let list = script(s, part); settle_all(mut s, move list, boxes, replies) } }
+        if after(args, "--open") is .Some(path) { let fx: Vec<Fx> = []; open_path(mut s, path, mut fx); perform(mut s, move fx, boxes, 0) }
+        window(mut s, boxes, replies, after(args, "--shot") is .Some(_))
+        // A stuck server must not keep the app alive, so leave without waiting for the workers.
+        std.sys.Process.exit(0)
+        for i in 0..SLOTS + 1 { std.sync.Channel.close(boxes[i]) }
+        Vec.drain_with(move tasks) { move t => std.tasks.Task.join_ok(move t) }
+    }
+    std.sync.Sink.release(move sink)
+    std.sync.Channel.release(move replies)
+    Vec.drain_with(move boxes) { move b => std.sync.Channel.release(move b) }
+    0u8
+}
+
+fn window(mut s: State, boxes: Vec<std.sync.Channel<Req>>, replies: std.sync.Channel<Reply>, shot: bool) needs { AppSys } {
+    let r = ui.app.Runner.open<Win, Msg>()
+    defer r.close()
+    loop {
+        let handle = r.window_handle(.Main)
+        let going = r.next(mut s, |s, mut sh| {
+            sh.window_with(.Main, "Vein", ui.app.WindowSpec {
+                kind: .Standard { initial_size: ui.app.Size { w: 1240.0, h: 780.0 }, min: .Some(ui.app.Size { w: 860.0, h: 520.0 }), toolbar: .Unified { sidebar_w: RAIL_W }, tabbed: true }
+                theme: if s.saved.light { .Light } else { .Dark }
+                capacity: 8192
+            })
+            sh.on_close(.Quit)
+            sh.on_quit(.Quit)
+            if s.waiting() { sh.every("tick", std.time.millis(16), .Tick) }
+        }, |_id, s, mut v| draw(s, mut v), |mut s, move m, mut cmds| {
+            // A screenshot run ends by closing the window, and has nobody to ask about unsaved edits.
+            if shot && m is .Quit { cmds.quit() } else { step(mut s, move m, mut cmds, boxes, replies, handle) }
+        })
+        if !going { break }
+    }
+}
+
+pub fn main() -> u8 {
+    provide {
+        SqliteSys, std.sys.SystemEnv, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live
+        std.sys.Random.Live, std.sys.TlsRoots.Live, std.sys.Dns.Live, std.os.Libc, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.KeychainSys
+        std.tasks.Tasks = std.tasks.PoolTasks
+    } {
+        provide { ui.desktop.Host.Live, ui.desktop.CredentialHost.Live } {
+            std.sys.Process.ignore_sigpipe()
+            run(std.os.args())
+        }
+    }
+}

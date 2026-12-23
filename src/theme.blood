@@ -1,0 +1,220 @@
+/// Colors, and the small building blocks every view is made of.
+namespace vein
+
+pub const RAIL_W: f32 = 56.0
+pub const TOP_H: f32 = 46.0
+pub const BAR_H: f32 = 42.0
+pub const FOOT_H: f32 = 28.0
+pub const INSPECT_W: f32 = 300.0
+
+/// Tints with alpha blend in linear light here, so on dark surfaces they need far less of it than
+/// a design tool would suggest.
+@derive(Copy)
+pub struct Pal {
+    pub dark: bool
+    pub rail: ui.Color
+    pub side: ui.Color
+    pub panel: ui.Color
+    pub raised: ui.Color
+    pub float: ui.Color
+    pub line: ui.Color
+    pub hover: ui.Color
+    pub press: ui.Color
+    /// Every other row, and the editor's current line.
+    pub stripe: ui.Color
+    /// The inside of inputs.
+    pub well: ui.Color
+    pub text: ui.Color
+    pub dim: ui.Color
+    pub faint: ui.Color
+    pub accent: ui.Color
+    pub sel: ui.Color
+    pub amber: ui.Color
+    pub red: ui.Color
+    pub green: ui.Color
+    pub keyword: ui.Color
+    pub string: ui.Color
+    pub number: ui.Color
+    pub func: ui.Color
+}
+
+fn rgb(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
+
+pub fn pal(light: bool) -> Pal {
+    if light {
+        return Pal {
+            dark: false, rail: rgb(0xE4E5E9u32), side: rgb(0xF1F2F4u32), panel: rgb(0xFFFFFFu32), raised: rgb(0xF4F5F7u32), float: rgb(0xFFFFFFu32)
+            line: ui.Color.srgb(20, 24, 36, 0.19), hover: ui.Color.srgb(20, 24, 36, 0.10), press: ui.Color.srgb(20, 24, 36, 0.19), stripe: ui.Color.srgb(20, 24, 36, 0.035), well: rgb(0xFFFFFFu32)
+            text: rgb(0x1D1F25u32), dim: rgb(0x5C606Bu32), faint: rgb(0x8A8E99u32), accent: rgb(0x2F6BEBu32), sel: ui.Color.srgb(47, 107, 235, 0.20)
+            amber: rgb(0xB26A00u32), red: rgb(0xCB2F3Bu32), green: rgb(0x1D8A4Eu32)
+            keyword: rgb(0x8B3FD1u32), string: rgb(0x1D7F4Bu32), number: rgb(0xB4540Au32), func: rgb(0x2563C9u32)
+        }
+    }
+    Pal {
+        dark: true, rail: rgb(0x121317u32), side: rgb(0x191A1Fu32), panel: rgb(0x1E1F25u32), raised: rgb(0x27282Fu32), float: rgb(0x26272Eu32)
+        line: ui.Color.srgb(255, 255, 255, 0.021), hover: ui.Color.srgb(255, 255, 255, 0.013), press: ui.Color.srgb(255, 255, 255, 0.034), stripe: ui.Color.srgb(255, 255, 255, 0.0035), well: rgb(0x141519u32)
+        text: rgb(0xE8E9EDu32), dim: rgb(0xA3A6B1u32), faint: rgb(0x747883u32), accent: rgb(0x6C9BFFu32), sel: ui.Color.srgb(108, 155, 255, 0.085)
+        amber: rgb(0xF0B35Au32), red: rgb(0xFF7A80u32), green: rgb(0x5FD495u32)
+        keyword: rgb(0xC79BFFu32), string: rgb(0x8FD6A4u32), number: rgb(0xF2B27Au32), func: rgb(0x7DB6FFu32)
+    }
+}
+
+/// The color a connection is known by.
+pub fn hue(i: u64) -> ui.Color {
+    match i % COLORS {
+        0 => rgb(0x5B8DEFu32), 1 => rgb(0x35A87Du32), 2 => rgb(0xE0823Du32), 3 => rgb(0xD9534Fu32)
+        4 => rgb(0x9A6CE0u32), 5 => rgb(0xD15C9Eu32), 6 => rgb(0x3FA3BFu32), _ => rgb(0x7C8493u32)
+    }
+}
+
+
+pub fn ink(mut v: ui.View<Msg>, pt: f32, face: u8, color: ui.Color) -> ui.StyleId {
+    v.style(ui.Style { font: ui.Font.sized(pt, face), color: .Some(color) })
+}
+
+pub fn txt(mut v: ui.View<Msg>, key: str, text: str, pt: f32, face: u8, color: ui.Color) {
+    let st = ink(mut v, pt, face, color)
+    v.text(key, text, st)
+}
+
+/// One line that takes the width left over and ends in an ellipsis.
+pub fn line(mut v: ui.View<Msg>, key: str, text: str, pt: f32, face: u8, color: ui.Color) {
+    let st = ink(mut v, pt, face, color)
+    v.text_box(key, text, .Fill, .Fixed(pt + 6.0), st)
+}
+
+pub fn sym(mut v: ui.View<Msg>, key: str, name: str, pt: f32, color: ui.Color) {
+    v.system_symbol(key, name, pt + 5.0, pt, 0u8, .Color { color })
+}
+
+/// An icon beside heavier text, drawn with strokes to match: 1 for medium, 2 for semibold.
+pub fn sym_bold(mut v: ui.View<Msg>, key: str, name: str, pt: f32, weight: u8, color: ui.Color) {
+    v.system_symbol(key, name, pt + 5.0, pt, weight, .Color { color })
+}
+
+/// The fill behind white text and ticks. The accent itself is too light for that on dark.
+pub fn solid_accent(p: Pal) -> ui.Color { if p.dark { rgb(0x3E6FE0u32) } else { p.accent } }
+
+/// A surface above the window. Its radius is the one inside it plus the padding and the border.
+/// `modal` ones sit higher, over a dimmed window.
+pub fn floating(p: Pal, radius: f32, modal: bool) -> ui.Style {
+    ui.Style {
+        overlay: true, blocks_input: true, bg: .Some(p.float), radius, border: .Some(p.line), border_w: 1.0
+        shadow_blur: if modal { 40.0 } else { 24.0 }, shadow_dy: if modal { 14.0 } else { 8.0 }, shadow_alpha: if modal { 0.42 } else { 0.34 }
+    }
+}
+
+/// The box around code or a long value in a dialog.
+pub fn code_box(p: Pal) -> ui.Style {
+    ui.Style { bg: .Some(if p.dark { p.well } else { p.raised }), radius: 8.0, border: .Some(p.line), border_w: 1.0, clip_children: true }
+}
+
+pub fn fill(mut v: ui.View<Msg>, c: ui.Color) -> ui.StyleId { v.style(ui.Style { bg: .Some(c) }) }
+
+pub fn hline(mut v: ui.View<Msg>, key: str, p: Pal) {
+    let st = fill(mut v, p.line)
+    v.rect(key, ui.Box { h: .Fixed(1.0), style: st })
+}
+
+pub fn vline(mut v: ui.View<Msg>, key: str, p: Pal) {
+    let st = fill(mut v, p.line)
+    v.rect(key, ui.Box { w: .Fixed(1.0), h: .Fill, style: st })
+}
+
+/// Places `body` at a point inside a stack.
+pub fn at(mut v: ui.View<Msg>, key: str, x: f32, y: f32, body: |mut ui.View<Msg>| -> ()) {
+    v.col(key, ui.Box { h: .Fill, pad: ui.Insets { left: clamp(x, 0.0, 1.0e6), top: clamp(y, 0.0, 1.0e6), right: 0.0, bottom: 0.0 } }) { mut v => body(mut v) }
+}
+
+@derive(Copy, Eq) pub enum Look { Primary, Plain, Quiet, Danger }
+
+pub fn btn(mut v: ui.View<Msg>, key: str, label: str, look: Look, p: Pal, move msg: Msg) { btn_with(mut v, key, "", label, "", look, p, move msg) }
+
+/// A button with an optional icon before its label and a shortcut after it.
+pub fn btn_with(mut v: ui.View<Msg>, key: str, icon: str, label: str, chord: str, look: Look, p: Pal, move msg: Msg) {
+    let white = rgb(0xFFFFFFu32)
+    let solid = if look is .Danger { if p.dark { rgb(0xC7414Bu32) } else { p.red } } else { solid_accent(p) }
+    let strong = look is .Primary | .Danger
+    let ink_color = if strong { white } else if look is .Quiet { p.dim } else { p.text }
+    let st = v.style(ui.Style {
+        radius: 6.0
+        bg: if strong { .Some(solid) } else if look is .Quiet { .None } else { .Some(p.raised) }
+        hover_bg: .Some(if strong { ui.Color.over_srgb(solid, white, 0.10) } else if look is .Quiet { p.hover } else { ui.Color.over_srgb(p.raised, p.text, 0.07) })
+        pressed_bg: .Some(if strong { ui.Color.over_srgb(solid, rgb(0u32), 0.14) } else { p.press })
+        border: if look is .Plain { .Some(p.line) } else { .None }
+        border_w: if look is .Plain { 1.0 } else { 0.0 }
+        // An icon carries its own space, so its side needs a little less.
+        pad: ui.Insets { left: if icon.is_empty() { 12.0 } else { 10.0 }, top: 0.0, right: 12.0, bottom: 0.0 }
+    })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center, gap: 6.0, style: st }) { mut v =>
+        v.on_click(move msg)
+        if !icon.is_empty() { sym_bold(mut v, "i", icon, 12.0, 1u8, ink_color) }
+        if !label.is_empty() { txt(mut v, "t", label, 12.5, ui.FACE_MEDIUM, ink_color) }
+        if !chord.is_empty() { txt(mut v, "k", chord, 11.0, ui.FACE_REGULAR, if strong { white.with_alpha(0.72) } else { p.faint }) }
+    }
+}
+
+/// An icon-only button that names itself on hover. `on` draws it as switched on.
+pub fn icon_btn(mut v: ui.View<Msg>, key: str, icon: str, tip: str, on: bool, left: bool, p: Pal, move msg: Msg) {
+    let st = v.style(ui.Style { radius: 6.0, bg: if on { .Some(p.sel) } else { .None }, hover_bg: .Some(if on { p.sel } else { p.hover }), pressed_bg: .Some(p.press) })
+    v.stack(key, ui.Box { w: .Fixed(28.0), h: .Fixed(28.0) }) { mut v =>
+        v.row("b", ui.Box { w: .Fixed(28.0), h: .Fixed(28.0), align: .Center, justify: .Center, style: st }) { mut v =>
+            v.on_click(move msg)
+            v.describe(0u8, tip)
+            sym(mut v, "i", icon, 13.0, if on { p.accent } else { p.dim })
+        }
+        let me = v.scope_id().child("b")
+        if v.is_hovered(me) && !tip.is_empty() { tooltip(mut v, tip, left, p) }
+    }
+}
+
+/// A label under the node it shares a stack with, growing right, or left near the window's edge.
+pub fn tooltip(mut v: ui.View<Msg>, tip: str, left: bool, p: Pal) {
+    let box = v.style(ui.Style { overlay: true, blocks_input: false, bg: .Some(if p.dark { rgb(0x3A3C45u32) } else { rgb(0x2A2C33u32) }), radius: 5.0, pad: ui.Insets.xy(8.0, 4.0), shadow_blur: 12.0, shadow_dy: 3.0, shadow_alpha: 0.28 })
+    v.col("tip", ui.Box { w: .Fixed(28.0), h: .Fixed(28.0), align: if left { .End } else { .Start }, pad: ui.Insets { left: 0.0, top: 33.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+        v.row("box", ui.Box { w: .Hug, style: box }) { mut v =>
+            txt(mut v, "t", tip, 11.5, ui.FACE_MEDIUM, rgb(0xF4F5F7u32))
+            v.decorative()
+        }
+    }
+}
+
+/// Text centers itself only in boxes less than two lines tall, so inputs stay under that.
+pub const INPUT_H: f32 = 28.0
+
+/// The look of an input. An empty one shows its label, faintly, as a placeholder.
+pub fn input_style(font: ui.Font, empty: bool, p: Pal) -> ui.Style {
+    ui.Style {
+        font, radius: 6.0, bg: .Some(p.well), hover_bg: .Some(p.well), pressed_bg: .Some(p.well), color: .Some(if empty { p.faint } else { p.text }), caret_ink: .Some(p.accent)
+        border: .Some(p.line), pressed_border: .Some(p.accent), border_w: 1.0, pad: ui.Insets.xy(9.0, 0.0)
+    }
+}
+
+/// A single-line input. `hint` is the placeholder, or `label` when there is none.
+pub fn input(mut v: ui.View<Msg>, key: str, label: str, value: str, hint: str, mono: bool, p: Pal, send: |move str| -> Msg) {
+    let st = v.style(input_style(ui.Font.sized(13.0, if mono { ui.FACE_MONO } else { ui.FACE_REGULAR }), value.is_empty(), p))
+    v.stack(key, ui.Box { h: .Fixed(INPUT_H) }) { mut v =>
+        v.field("f", if hint.is_empty() { label } else { hint }, value, ui.FieldSpec { h: .Fixed(INPUT_H), style: st }, |move x| send(move x))
+    }
+}
+
+/// A small rounded label.
+pub fn chip(mut v: ui.View<Msg>, key: str, text: str, color: ui.Color) {
+    let st = v.style(ui.Style { bg: .Some(color.with_alpha(0.15)), radius: 4.0, pad: ui.Insets.xy(6.0, 2.0) })
+    v.row(key, ui.Box { w: .Hug, style: st }) { mut v => txt(mut v, "t", text, 10.5, ui.FACE_MEDIUM, color) }
+}
+
+/// Tabs that pick one of a few views.
+pub fn segments(mut v: ui.View<Msg>, key: str, labels: Vec<str>, on: u64, wide: bool, p: Pal, pick: |u64| -> Msg) {
+    let tray = v.style(ui.Style { bg: .Some(if p.dark { p.well } else { rgb(0xE6E8ECu32) }), radius: 7.0, pad: ui.Insets.all(2.0) })
+    v.row(key, ui.Box { w: if wide { .Fill } else { .Hug }, h: .Fixed(28.0), gap: 2.0, style: tray }) { mut v =>
+        for i in 0..labels.len() {
+            let here = i == on
+            let st = v.style(ui.Style { bg: if here { .Some(if p.dark { rgb(0x33353Eu32) } else { rgb(0xFFFFFFu32) }) } else { .None }, hover_bg: if here { .None } else { .Some(p.hover) }, pressed_bg: if here { .None } else { .Some(p.press) }, radius: 5.0, pad: ui.Insets.xy(11.0, 0.0) })
+            v.row_ix(i, ui.Box { w: if wide { .Fill } else { .Hug }, h: .Fixed(24.0), align: .Center, justify: .Center, style: st }) { mut v =>
+                v.on_click(pick(i))
+                txt(mut v, "t", labels[i], 12.0, ui.FACE_MEDIUM, if here { p.text } else { p.dim })
+            }
+        }
+    }
+}

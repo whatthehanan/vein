@@ -1,0 +1,109 @@
+/// Results as CSV, JSON, SQL inserts and Markdown.
+namespace vein
+
+@derive(Copy, Eq, Show)
+pub enum Format { Csv, Json, Sql, Markdown }
+
+pub fn Format.ext(f: Format) -> str { match f { .Csv => "csv", .Json => "json", .Sql => "sql", .Markdown => "md" } }
+pub fn Format.label(f: Format) -> str { match f { .Csv => "CSV", .Json => "JSON", .Sql => "SQL INSERT", .Markdown => "Markdown" } }
+
+priv fn csv_field(mut b: std.bytes.Bytes, s: str, sep: str) {
+    if s.contains(sep) || s.contains("\"") || s.contains("\n") || s.contains("\r") {
+        b.push_byte('"')
+        b.push_str(s.replace("\"", "\"\""))
+        b.push_byte('"')
+    } else { b.push_str(s) }
+}
+
+/// Rows separated by `sep`, with quoting only where needed. NULL is an empty field.
+pub fn to_csv(r: ResultSet, rows: Vec<u64>, sep: str, header: bool) -> str {
+    let b = std.bytes.Bytes.new()
+    if header {
+        for i in 0..r.cols.len() {
+            if i > 0 { b.push_str(sep) }
+            csv_field(mut b, r.cols[i].name, sep)
+        }
+        b.push_byte('\n')
+    }
+    for y in rows {
+        for i in 0..r.rows[y].len() {
+            if i > 0 { b.push_str(sep) }
+            if r.rows[y][i] is .Some(s) { csv_field(mut b, s, sep) }
+        }
+        b.push_byte('\n')
+    }
+    b.into_str_lossy()
+}
+
+pub fn to_json(r: ResultSet, rows: Vec<u64>) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_byte('[')
+    let first = true
+    for y in rows {
+        b.push_str(if first { "\n  {" } else { ",\n  {" })
+        first = false
+        for i in 0..r.cols.len() {
+            if i > 0 { b.push_str(", ") }
+            std.json.push_str_with(mut b, r.cols[i].name, std.json.PutStrOptions {})
+            b.push_str(": ")
+            match r.rows[y][i] {
+                .None => b.push_str("null")
+                .Some(s) => {
+                    let k = r.cols[i].kind
+                    if (k is .Number && is_json_number(s)) || (k is .Bool && (s == "true" || s == "false")) { b.push_str(s) }
+                    else { std.json.push_str_with(mut b, s, std.json.PutStrOptions {}) }
+                }
+            }
+        }
+        b.push_byte('}')
+    }
+    b.push_str("\n]\n")
+    b.into_str_lossy()
+}
+
+/// `is_plain_number` also accepts "007", ".5" and "5.", which JSON doesn't.
+priv fn is_json_number(s: str) -> bool {
+    if !is_plain_number(s) || s.ends_with(".") { return false }
+    let t = if s.starts_with("-") { slice_text(s, 1, s.len()) } else { s.clone() }
+    if t.starts_with(".") { return false }
+    !(t.len() > 1 && t.starts_with("0") && !t.starts_with("0."))
+}
+
+pub fn to_inserts(r: ResultSet, rows: Vec<u64>, target: str, engine: Engine) -> str {
+    let names = std.text.join([quote_ident(c.name, engine) for c in r.cols], ", ")
+    let b = std.bytes.Bytes.new()
+    for y in rows {
+        b.push_str("INSERT INTO $target ($names) VALUES (")
+        for i in 0..r.cols.len() {
+            if i > 0 { b.push_str(", ") }
+            b.push_str(literal(r.rows[y][i], r.cols[i].kind, engine))
+        }
+        b.push_str(");\n")
+    }
+    b.into_str_lossy()
+}
+
+pub fn to_markdown(r: ResultSet, rows: Vec<u64>) -> str {
+    let b = std.bytes.Bytes.new()
+    for c in r.cols { b.push_str("| ${c.name.replace("|", "\\|")} ") }
+    b.push_str("|\n")
+    for _ in r.cols { b.push_str("| --- ") }
+    b.push_str("|\n")
+    for y in rows {
+        for i in 0..r.cols.len() {
+            let s = r.cell(y, i)
+            b.push_str("| ${s.replace("|", "\\|").replace("\n", " ")} ")
+        }
+        b.push_str("|\n")
+    }
+    b.into_str_lossy()
+}
+
+pub fn render(f: Format, r: ResultSet, rows: Vec<u64>, target: str, engine: Engine) -> str {
+    match f {
+        .Csv => to_csv(r, rows, ",", true)
+        .Json => to_json(r, rows)
+        .Sql => to_inserts(r, rows, target, engine)
+        .Markdown => to_markdown(r, rows)
+    }
+}

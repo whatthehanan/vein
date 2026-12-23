@@ -1,0 +1,431 @@
+/// MySQL and MariaDB over TCP: the client/server protocol with text results.
+namespace vein
+
+priv const CLIENT_LONG_PASSWORD: u32 = 0x1
+/// Count matched rows, not changed ones, so saving an unchanged value still reports its row.
+priv const CLIENT_FOUND_ROWS: u32 = 0x2
+priv const CLIENT_LONG_FLAG: u32 = 0x4
+priv const CLIENT_CONNECT_WITH_DB: u32 = 0x8
+priv const CLIENT_PROTOCOL_41: u32 = 0x200
+priv const CLIENT_TRANSACTIONS: u32 = 0x2000
+priv const CLIENT_SECURE_CONNECTION: u32 = 0x8000
+priv const CLIENT_MULTI_RESULTS: u32 = 0x20000
+priv const CLIENT_PLUGIN_AUTH: u32 = 0x80000
+priv const MORE_RESULTS: u64 = 0x8
+priv const CHARSET_UTF8MB4: u8 = 45
+priv const BINARY_CHARSET: u64 = 63
+
+pub linear struct MyConn {
+    priv t: pg.TcpTransport
+    priv rx: std.bytes.Bytes
+    priv at: u64
+    priv seq: u8
+    pub thread_id: u64
+    /// Set once the socket has failed; nothing more can be sent on it.
+    pub dead: bool
+    pub version: str
+}
+
+/// Bounds-checked reader over one packet.
+priv struct Pk { at: u64 = 0 }
+
+priv fn short() -> DbError { DbError { message: "The server sent a malformed packet." } }
+
+priv fn pk_int(mut p: Pk, b: [u8], n: u64) -> u64 fails { DbError } {
+    if p.at + n > b.len() { fail short() }
+    let v: u64 = 0
+    let i: u64 = 0
+    while i < n { v |= b[p.at + i].to_u64() << (8 * i); i += 1 }
+    p.at += n
+    v
+}
+
+/// A length-encoded integer; `.None` is the NULL marker.
+priv fn pk_len(mut p: Pk, b: [u8]) -> Option<u64> fails { DbError } {
+    let c = pk_int(mut p, b, 1)?
+    if c < 0xfb { return .Some(c) }
+    if c == 0xfb { return .None }
+    .Some(pk_int(mut p, b, if c == 0xfc { 2 } else if c == 0xfd { 3 } else { 8 })?)
+}
+
+priv fn pk_span(mut p: Pk, b: [u8]) -> Option<Span> fails { DbError } {
+    let .Some(n) = pk_len(mut p, b)? else { return .None }
+    if n > b.len() - p.at { fail short() }
+    let from = p.at
+    p.at += n
+    .Some(Span { from, to: from + n })
+}
+
+priv fn pk_str(mut p: Pk, b: [u8]) -> str fails { DbError } {
+    match pk_span(mut p, b)? { .Some(s) => std.text.from_utf8_lossy(b[s.from..s.to]), .None => "" }
+}
+
+priv fn pk_cstr(mut p: Pk, b: [u8]) -> str {
+    let from = p.at
+    while p.at < b.len() && b[p.at] != 0 { p.at += 1 }
+    let s = std.text.from_utf8_lossy(b[from..p.at])
+    if p.at < b.len() { p.at += 1 }
+    s
+}
+
+priv fn net_err(e: pg.Error) -> DbError {
+    DbError { message: match e {
+        .Io(m) => "Network error: $m"
+        .Closed => "The server closed the connection."
+        other => std.text.show(other)
+    } }
+}
+
+priv fn MyConn.fill(mut c: MyConn, need: u64) needs { std.sys.Net } fails { DbError } {
+    if c.at > 1048576 { c.rx.consume(c.at); c.at = 0 }
+    while c.rx.len() - c.at < need {
+        let got = c.t.read_some(mut c.rx, 262144) catch { e => { c.dead = true; fail net_err(e) } }
+        if got == 0 { c.dead = true; fail DbError { message: "The server closed the connection." } }
+    }
+}
+
+/// Reads one logical packet, joining 16 MB continuations.
+priv fn MyConn.read(mut c: MyConn) -> Vec<u8> needs { std.sys.Net } fails { DbError } {
+    let out: Vec<u8> = []
+    loop {
+        c.fill(4)?
+        let h = c.rx.view_range(c.at, c.at + 4)
+        let n = h[0].to_u64() | (h[1].to_u64() << 8) | (h[2].to_u64() << 16)
+        c.seq = h[3].wrapping_add(1)
+        c.at += 4
+        c.fill(n)?
+        out.push_bytes(c.rx.view_range(c.at, c.at + n))
+        c.at += n
+        if n < 0xffffff { break }
+    }
+    out
+}
+
+priv fn MyConn.write(mut c: MyConn, body: [u8]) needs { std.sys.Net } fails { DbError } {
+    let at: u64 = 0
+    loop {
+        let n = std.num.min(body.len() - at, 0xffffffu64)
+        let out = std.bytes.Bytes.with_capacity(n + 4)
+        out.push_u24_le(n.to_u32())
+        out.push_byte(c.seq)
+        out.push_bytes(body[at..at + n])
+        c.seq = c.seq.wrapping_add(1)
+        c.t.write_all(out.view_of()) catch { e => { c.dead = true; fail net_err(e) } }
+        at += n
+        if n < 0xffffff { break }
+    }
+}
+
+priv fn my_error(b: [u8]) -> DbError {
+    let p = Pk { at: 1 }
+    let code = pk_int(mut p, b, 2) ?? 0
+    if p.at < b.len() && b[p.at] == '#' { p.at = std.num.min(p.at + 6, b.len()) }
+    let text = std.text.from_utf8_lossy(b[p.at..])
+    DbError { message: "$text (error $code)" }
+}
+
+priv fn xor_into(mut a: [u8], b: [u8]) {
+    let i: u64 = 0
+    while i < a.len() { a[i] = a[i] ^ b[i % b.len()]; i += 1 }
+}
+
+/// SHA1(p) XOR SHA1(nonce + SHA1(SHA1(p)))
+pub fn native_scramble(password: str, nonce: [u8]) -> Vec<u8> {
+    if password.is_empty() { return [] }
+    let h1 = std.crypto.sha1(password)
+    let h2 = std.crypto.sha1(h1)
+    let h = std.crypto.Sha1.new()
+    h.update(nonce)
+    h.update(h2)
+    let out = h.finish()
+    xor_into(mut out, h1)
+    let v: Vec<u8> = []
+    v.push_bytes(out)
+    v
+}
+
+/// SHA256(p) XOR SHA256(SHA256(SHA256(p)) + nonce)
+pub fn sha2_scramble(password: str, nonce: [u8]) -> Vec<u8> {
+    if password.is_empty() { return [] }
+    let h1 = std.crypto.sha256(password)
+    let h2 = std.crypto.sha256(h1)
+    let h = std.crypto.Sha256.new()
+    h.update(h2)
+    h.update(nonce)
+    let out = h.finish()
+    xor_into(mut out, h1)
+    let v: Vec<u8> = []
+    v.push_bytes(out)
+    v
+}
+
+priv fn scramble(plugin: str, password: str, nonce: [u8]) -> Vec<u8> fails { DbError } {
+    if plugin == "caching_sha2_password" { return sha2_scramble(password, nonce) }
+    if plugin == "mysql_native_password" || plugin.is_empty() { return native_scramble(password, nonce) }
+    fail DbError { message: "The server wants \"$plugin\" authentication, which Vein doesn't support. Use caching_sha2_password or mysql_native_password." }
+}
+
+priv fn mgf1(seed: [u8], n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u32 = 0
+    while out.len() < n {
+        let h = std.crypto.Sha1.new()
+        h.update(seed)
+        let ctr: [u8; 4] = [(i >> 24).to_u8(), (i >> 16).to_u8(), (i >> 8).to_u8(), i.to_u8()]
+        h.update(ctr)
+        out.push_bytes(h.finish())
+        i += 1
+    }
+    out.truncate(n)
+    out
+}
+
+/// RSA-OAEP (SHA-1) encryption of `msg` for the modulus and exponent in a PEM public key.
+pub fn oaep_encrypt(pem: str, msg: [u8], seed: [u8; 20]) -> Vec<u8> fails { DbError } {
+    let bad = "The server sent a public key Vein can't read."
+    let b64 = std.bytes.Bytes.new()
+    for line in pem.lines() { if !line.starts_with("-----") { b64.push_str(line.trim()) } }
+    let der = std.enc.base64_decode_vec(b64.view_of(), .Standard) catch { _ => fail DbError { message: bad.clone() } }
+    // SubjectPublicKeyInfo { AlgorithmIdentifier, BIT STRING { SEQUENCE { n, e } } }
+    let (n, e) = try {
+        let all = tls.DerReader.new(der)
+        let outer = all.next(der)?
+        let spki = all.enter(outer)?
+        let _ = spki.next(der)?
+        let bits = spki.next(der)?
+        let body = tls.der_bits(der, bits)?
+        let inner = spki.over(body.bytes)?
+        let seq = inner.next(der)?
+        let key = inner.enter(seq)?
+        let ni = key.next(der)?
+        let ei = key.next(der)?
+        (tls.der_uint(der, ni)?, tls.der_uint(der, ei)?)
+    } catch { _ => fail DbError { message: bad.clone() } }
+    let nb = der.view_span(n)
+    let eb = der.view_span(e)
+    let k = nb.len()
+    if !tls.rsa_key_ok(nb, eb) || msg.len() + 42 > k { fail DbError { message: bad.clone() } }
+    let db: Vec<u8> = []
+    db.push_bytes(std.crypto.sha1(b""))
+    while db.len() < k - 21 - 1 - msg.len() { db.push(0) }
+    db.push(1)
+    db.push_bytes(msg)
+    let mask = mgf1(seed, db.len())
+    xor_into(mut db.items.slice_mut(0, db.len()), mask)
+    let ms = seed
+    let mask2 = mgf1(db, 20)
+    xor_into(mut ms, mask2)
+    let em: Vec<u8> = [0]
+    em.push_bytes(ms)
+    em.push_bytes(db)
+    let out = std.bytes.Bytes.new()
+    tls.rsa_modpow(em, eb, nb, mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn MyConn.authenticate(mut c: MyConn, password: str, move nonce: Vec<u8>, move plugin: str)
+    needs { std.sys.Net, std.sys.Random } fails { DbError } {
+    loop {
+        let b = c.read()?
+        if b.len() == 0 { fail short() }
+        if b[0] == 0x00 { return }
+        if b[0] == 0xff { fail my_error(b) }
+        if b[0] == 0xfe {
+            let p = Pk { at: 1 }
+            plugin = pk_cstr(mut p, b)
+            nonce = []
+            let end = if b.len() > p.at && b[b.len() - 1] == 0 { b.len() - 1 } else { b.len() }
+            nonce.push_bytes(b.view_of()[p.at..end])
+            c.write(scramble(plugin, password, nonce)?)?
+            continue
+        }
+        if b[0] != 0x01 || b.len() < 2 { fail short() }
+        if b[1] == 0x03 { continue }
+        if b[1] == 0x04 {
+            // Full authentication: send the password encrypted with the server's RSA key.
+            c.write(b"\x02")?
+            let k = c.read()?
+            if k.len() < 2 || k[0] != 0x01 { fail DbError { message: "The server refused to share its public key, so the password can't be sent safely." } }
+            let pw: Vec<u8> = std.bytes.of_str(password)
+            pw.push(0)
+            xor_into(mut pw.items.slice_mut(0, pw.len()), nonce)
+            let seed: [u8; 20] = [0; 20]
+            let fresh = std.sys.Random.bytes(20) catch { _ => fail DbError { message: "macOS returned no random bytes, so the password can't be encrypted." } }
+            for i in 0..20u64 { seed[i] = fresh[i] }
+            c.write(oaep_encrypt(std.text.from_utf8_lossy(k.view_of()[1..]), pw, seed)?)?
+            continue
+        }
+        fail short()
+    }
+}
+
+priv fn MyConn.handshake(mut c: MyConn, p: Profile, password: str) needs { std.sys.Net, std.sys.Random } fails { DbError } {
+    let b = c.read()?
+    if b.len() == 0 { fail short() }
+    if b[0] == 0xff { fail my_error(b) }
+    if b[0] != 10 { fail DbError { message: "This doesn't look like a MySQL server." } }
+    let k = Pk { at: 1 }
+    c.version = pk_cstr(mut k, b)
+    c.thread_id = pk_int(mut k, b, 4)?
+    if b.len() < k.at + 9 { fail short() }
+    let nonce: Vec<u8> = []
+    nonce.push_bytes(b.view_of()[k.at..k.at + 8])
+    k.at += 9
+    let caps = pk_int(mut k, b, 2)?
+    let _ = pk_int(mut k, b, 3)?
+    caps |= pk_int(mut k, b, 2)? << 16
+    let auth_len = pk_int(mut k, b, 1)?
+    k.at += 10
+    let rest = std.num.max(13u64, std.num.max(auth_len, 8u64) - 8)
+    if k.at + rest > b.len() { fail short() }
+    nonce.push_bytes(b.view_of()[k.at..k.at + 12])
+    k.at += rest
+    let plugin = if caps & CLIENT_PLUGIN_AUTH.to_u64() != 0 { pk_cstr(mut k, b) } else { "mysql_native_password" }
+    if plugin != "caching_sha2_password" { plugin = "mysql_native_password" }
+
+    let flags = CLIENT_LONG_PASSWORD | CLIENT_FOUND_ROWS | CLIENT_LONG_FLAG | CLIENT_PROTOCOL_41 | CLIENT_TRANSACTIONS
+        | CLIENT_SECURE_CONNECTION | CLIENT_MULTI_RESULTS | CLIENT_PLUGIN_AUTH
+    if !p.database.is_empty() { flags |= CLIENT_CONNECT_WITH_DB }
+    let o = std.bytes.Bytes.new()
+    o.push_u32_le(flags)
+    o.push_u32_le(0x40000000)
+    o.push_byte(CHARSET_UTF8MB4)
+    for _ in 0..23u64 { o.push_byte(0) }
+    o.push_str(p.user)
+    o.push_byte(0)
+    let auth = scramble(plugin, password, nonce)?
+    o.push_byte(auth.len().to_u8())
+    o.push_bytes(auth)
+    if !p.database.is_empty() { o.push_str(p.database); o.push_byte(0) }
+    o.push_str(plugin)
+    o.push_byte(0)
+    c.write(o.view_of())?
+    c.authenticate(password, move nonce, move plugin)?
+}
+
+pub fn my_connect(p: Profile, password: str) -> MyConn
+    needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random } fails { DbError } {
+    let t = pg.dial_tcp(p.host, p.port_or_default().to_u16(), 8000) catch { e => fail net_err(e) }
+    let c = MyConn { t: move t, rx: std.bytes.Bytes.new(), at: 0, seq: 0, thread_id: 0, dead: false, version: "" }
+    let bad: Option<DbError> = try { c.handshake(p, password)?; .None } catch { e => .Some(e) }
+    if bad is .Some(e) {
+        let why = e.message.clone()
+        my_close(move c)
+        fail DbError { message: move why }
+    }
+    c
+}
+
+pub fn my_close(move c: MyConn) needs { std.sys.Net } {
+    c.seq = 0
+    c.write(b"\x01") ?? ()
+    let MyConn { t, .. } = move c
+    pg.TcpTransport.close(move t)
+}
+
+priv fn my_type(t: u64, flags: u64, charset: u64) -> (str, Kind) {
+    let bin = charset == BINARY_CHARSET
+    if t == 1 { return ("tinyint", .Number) }
+    if t == 2 { return ("smallint", .Number) }
+    if t == 3 { return ("int", .Number) }
+    if t == 8 { return ("bigint", .Number) }
+    if t == 9 { return ("mediumint", .Number) }
+    if t == 4 { return ("float", .Number) }
+    if t == 5 { return ("double", .Number) }
+    if t == 0 || t == 246 { return ("decimal", .Number) }
+    if t == 7 { return ("timestamp", .Time) }
+    if t == 10 || t == 14 { return ("date", .Time) }
+    if t == 11 { return ("time", .Time) }
+    if t == 12 { return ("datetime", .Time) }
+    if t == 13 { return ("year", .Time) }
+    if t == 16 { return ("bit", .Blob) }
+    if t == 245 { return ("json", .Json) }
+    if t == 255 { return ("geometry", .Blob) }
+    if t >= 249 && t <= 252 { return if bin { ("blob", Kind.Blob) } else { ("text", Kind.Text) } }
+    if flags & 0x100 != 0 { return ("enum", .Text) }
+    if flags & 0x800 != 0 { return ("set", .Text) }
+    if t == 254 { return if bin { ("binary", Kind.Blob) } else { ("char", Kind.Text) } }
+    if bin { ("varbinary", .Blob) } else { ("varchar", .Text) }
+}
+
+priv struct MyDone { affected: u64 = 0, status: u64 = 0 }
+
+priv fn my_ok(b: [u8]) -> MyDone fails { DbError } {
+    let p = Pk { at: 1 }
+    let affected = pk_len(mut p, b)? ?? 0
+    let _ = pk_len(mut p, b)?
+    MyDone { affected, status: pk_int(mut p, b, 2)? }
+}
+
+/// Reads one result; answers whether another follows.
+priv fn MyConn.result(mut c: MyConn, mut out: ResultSet, limit: u64) -> bool needs { std.sys.Net } fails { DbError } {
+    let head = c.read()?
+    if head.len() == 0 { fail short() }
+    if head[0] == 0xff { fail my_error(head) }
+    if head[0] == 0x00 {
+        let d = my_ok(head)?
+        out.affected += d.affected.to_i64()
+        return d.status & MORE_RESULTS != 0
+    }
+    if head[0] == 0xfb { fail DbError { message: "LOAD DATA LOCAL isn't supported." } }
+    let hp = Pk {}
+    let n = pk_len(mut hp, head)? ?? 0
+    out.cols.clear()
+    out.rows.clear()
+    out.truncated = false
+    for _ in 0..n {
+        let b = c.read()?
+        let p = Pk {}
+        for _ in 0..4u64 { let _ = pk_span(mut p, b)? }
+        let name = pk_str(mut p, b)?
+        let _ = pk_span(mut p, b)?
+        let _ = pk_int(mut p, b, 1)?
+        let charset = pk_int(mut p, b, 2)?
+        let _ = pk_int(mut p, b, 4)?
+        let t = pk_int(mut p, b, 1)?
+        let (ty, kind) = my_type(t, pk_int(mut p, b, 2)?, charset)
+        out.cols.push(Column { name: move name, ty, kind })
+    }
+    let _ = c.read()?
+    loop {
+        let b = c.read()?
+        if b.len() == 0 { fail short() }
+        if b[0] == 0xff { fail my_error(b) }
+        if b[0] == 0xfe && b.len() < 9 {
+            let p = Pk { at: 3 }
+            return pk_int(mut p, b, 2)? & MORE_RESULTS != 0
+        }
+        // Rows past the limit are read and dropped, which keeps the connection in step.
+        if out.rows.len() >= limit { out.truncated = true; continue }
+        let row: Vec<Option<str>> = Vec.with_capacity(n)
+        let p = Pk {}
+        for i in 0..n {
+            match pk_span(mut p, b)? {
+                .None => row.push(.None)
+                .Some(s) => {
+                    let raw = b.view_of()[s.from..s.to]
+                    row.push(.Some(if out.cols[i].kind is .Blob { hex_blob(raw) } else { std.text.from_utf8_lossy(raw) }))
+                }
+            }
+        }
+        out.rows.push(move row)
+    }
+}
+
+/// Runs one statement. A procedure that answers with several results keeps the last one.
+pub fn MyConn.run(mut c: MyConn, sql: str, limit: u64) -> ResultSet needs { std.sys.Net, std.sys.Clock } {
+    let t0 = std.sys.Clock.now()
+    let out = ResultSet { sql: sql.clone() }
+    let bad: Option<DbError> = try {
+        c.seq = 0
+        let q = std.bytes.Bytes.with_capacity(sql.len() + 1)
+        q.push_byte(3)
+        q.push_str(sql)
+        c.write(q.view_of())?
+        while c.result(mut out, limit)? {}
+        .None
+    } catch { e => .Some(e) }
+    if bad is .Some(e) { out.error = e.message.clone() }
+    out.elapsed_us = (std.sys.Clock.now() - t0) / 1000
+    out
+}

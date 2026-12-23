@@ -1,0 +1,359 @@
+/// Everything that floats above the window: menus, dialogs, the palette, suggestions and toasts.
+namespace vein
+
+pub fn overlays(s: State, w: f32, h: f32, p: Pal, mut v: ui.View<Msg>) {
+    match s.overlay {
+        .None => hints(s, w, h, p, mut v)
+        .Form => form(s, w, h, p, mut v)
+        .Palette { text, pick } => palette(s, text, pick, w, h, p, mut v)
+        .Menu(m) => menu(s, m, w, h, p, mut v)
+        .Confirm(k) => {
+            sheet(mut v, 400.0, w, p) { mut v => confirm_card(k, p, mut v) }
+        }
+        .SaveAs { name } => {
+            sheet(mut v, 360.0, w, p) { mut v =>
+                txt(mut v, "t", "Save query", 15.0, ui.FACE_SEMIBOLD, p.text)
+                input(mut v, "name", "Name", name, "Monthly signups", false, p, |move x| .SaveAsText(move x))
+                buttons(mut v) { mut v =>
+                    btn(mut v, "no", "Cancel", .Plain, p, .Dismiss)
+                    btn(mut v, "yes", "Save", .Primary, p, .SaveAsDone)
+                }
+                v.key(.Enter, ui.Mods {}, .SaveAsDone)
+            }
+        }
+        .Value { col, .. } => {
+            if s.here() is .Some((c, t)) {
+                let tab = s.conns[c].tabs[t]
+                let cols = tab.grids[tab.at].set.cols
+                let locked = !tab.locked(s.conns[c].profile.read_only).is_empty()
+                let wide = clamp(w - 160.0, 320.0, 760.0)
+                sheet(mut v, wide, w, p) { mut v => value_card(s, cols, col, locked, wide, h, p, mut v) }
+            }
+        }
+        .Shortcuts => keys_help(w, p, mut v)
+    }
+    toasts(s, w, h, p, mut v)
+}
+
+/// A dialog in the middle of a dimmed window.
+priv fn sheet(mut v: ui.View<Msg>, wide: f32, w: f32, p: Pal, body: |mut ui.View<Msg>| -> ()) {
+    let dim = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.srgb(0, 0, 0, if p.dark { 0.5 } else { 0.28 })) })
+    let card = v.style(ui.Style { pad: ui.Insets.all(20.0), ..floating(p, 13.0, true) })
+    v.stack("sheet", ui.Box { h: .Fill, style: dim }) { mut v =>
+        v.rect("back", ui.Box { h: .Fill })
+        v.on_click(.Dismiss)
+        v.decorative()
+        at(mut v, "place", (w - wide) / 2.0, 92.0) { mut v =>
+            v.col("card", ui.Box { w: .Fixed(wide), gap: 12.0, style: card }) { mut v =>
+                v.key(.Escape, ui.Mods {}, .Dismiss)
+                body(mut v)
+            }
+        }
+    }
+}
+
+priv fn buttons(mut v: ui.View<Msg>, body: |mut ui.View<Msg>| -> ()) {
+    v.row("buttons", ui.Box { justify: .End, align: .Center, gap: 8.0, pad: ui.Insets { left: 0.0, top: 6.0, right: 0.0, bottom: 0.0 } }) { mut v => body(mut v) }
+}
+
+priv fn labeled(mut v: ui.View<Msg>, key: str, label: str, p: Pal, body: |mut ui.View<Msg>| -> ()) {
+    v.row(key, ui.Box { align: .Center, gap: 12.0 }) { mut v =>
+        let st = v.style(ui.Style { font: ui.Font.aligned(12.5, ui.FACE_REGULAR, .Right), color: .Some(p.dim) })
+        v.text_box("l", label, .Fixed(72.0), .Fixed(18.0), st)
+        v.row("v", ui.Box { align: .Center, gap: 8.0 }) { mut v => body(mut v) }
+    }
+}
+
+priv fn check(mut v: ui.View<Msg>, key: str, label: str, on: bool, p: Pal, move msg: Msg) {
+    let row = v.style(ui.Style { radius: 5.0 })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(24.0), align: .Center, gap: 7.0, style: row }) { mut v =>
+        v.on_click(move msg)
+        let box = v.style(ui.Style { bg: if on { .Some(solid_accent(p)) } else { .None }, border: .Some(if on { solid_accent(p) } else { p.faint }), border_w: 1.0, radius: 4.0 })
+        v.row("b", ui.Box { w: .Fixed(16.0), h: .Fixed(16.0), align: .Center, justify: .Center, style: box }) { mut v => if on { sym_bold(mut v, "c", "checkmark", 9.0, 2u8, rgb(0xFFFFFFu32)) } }
+        txt(mut v, "t", label, 12.5, ui.FACE_REGULAR, p.text)
+    }
+}
+
+priv fn form(s: State, w: f32, h: f32, p: Pal, mut v: ui.View<Msg>) {
+    let f = s.form
+    let q = f.profile
+    let _ = h
+    sheet(mut v, 480.0, w, p) { mut v => form_card(f, q, p, mut v) }
+}
+
+/// A password field. What you type is covered by dots, and never shown.
+priv fn secret(mut v: ui.View<Msg>, value: str, p: Pal) {
+    let hidden: Option<ui.Color> = .Some(ui.Color.clear())
+    let st = v.style(ui.Style { color: hidden, hover_color: hidden, pressed_color: hidden, ..input_style(ui.Font.sized(13.0, ui.FACE_MONO), false, p) })
+    v.stack("secret", ui.Box { h: .Fixed(INPUT_H) }) { mut v =>
+        v.field("f", "Password", value, ui.FieldSpec { h: .Fixed(INPUT_H), style: st }, |move x| .Field(.Password, move x))
+        v.row("dots", ui.Box { h: .Fixed(INPUT_H), align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+            let n = char_count(value, 0, value.len())
+            let dots = ""
+            for _ in 0..n { dots.push("•") }
+            line(mut v, "t", if n == 0 { "Kept in your Keychain" } else { dots }, 13.0, if n == 0 { ui.FACE_REGULAR } else { ui.FACE_MONO }, if n == 0 { p.faint } else { p.text })
+            v.decorative()
+        }
+    }
+}
+
+priv fn entry_row(mut v: ui.View<Msg>, ix: u64, e: Entry, on: bool, tall: f32, p: Pal, move msg: Msg) {
+    let c = if e.danger { p.red } else { p.text }
+    let st = v.style(ui.Style { bg: if on { .Some(p.sel) } else { .None }, hover_bg: .Some(if on { p.sel } else { p.hover }), pressed_bg: .Some(p.press), radius: 6.0, pad: ui.Insets.xy(9.0, 0.0) })
+    v.row_ix(ix, ui.Box { h: .Fixed(tall), align: .Center, gap: 9.0, style: st }) { mut v =>
+        v.on_click(move msg)
+        if !e.icon.is_empty() { sym(mut v, "i", e.icon, 12.0, if e.danger { p.red } else { p.dim }) }
+        line(mut v, "t", e.label, 13.0, ui.FACE_REGULAR, c)
+        if !e.note.is_empty() { txt(mut v, "n", e.note, 11.5, ui.FACE_REGULAR, p.faint) }
+        if e.checked { sym(mut v, "c", "checkmark", 10.5, p.accent) }
+    }
+}
+
+priv fn menu(s: State, m: Menu, w: f32, h: f32, p: Pal, mut v: ui.View<Msg>) {
+    let list = s.menu_entries(m.what)
+    let wide: f32 = 236.0
+    let splits = 0u64
+    for e in list { if e.split { splits += 1 } }
+    let tall = clamp(list.len().to_f32() * 28.0 + splits.to_f32() * 9.0 + 12.0, 40.0, clamp(h - 60.0, 80.0, 420.0))
+    // A row menu opens where the click was, which the grid knows only relative to itself.
+    let x = if m.x < 0.0 { RAIL_W + s.sidebar_w + 90.0 } else { m.x }
+    let y = if m.x < 0.0 { m.y + TOP_H + BAR_H + HEAD_H } else { m.y }
+    let layer = v.style(ui.Style { overlay: true, blocks_input: true })
+    let card = v.style(floating(p, 13.0, false))
+    v.stack("menu", ui.Box { h: .Fill, style: layer }) { mut v =>
+        v.rect("back", ui.Box { h: .Fill })
+        v.on_click(.Dismiss)
+        v.decorative()
+        at(mut v, "place", clamp(x, 8.0, w - wide - 8.0), clamp(y, 8.0, h - tall - 8.0)) { mut v => menu_card(list, wide, tall, card, p, mut v) }
+    }
+}
+
+priv fn palette(s: State, text: str, pick: u64, w: f32, h: f32, p: Pal, mut v: ui.View<Msg>) {
+    let list = s.palette_entries(text)
+    let wide = clamp(w - 120.0, 300.0, 560.0)
+    let show: u64 = if h > 520.0 { 10 } else { 6 }
+    let from = if pick >= show { pick + 1 - show } else { 0 }
+    let layer = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.srgb(0, 0, 0, if p.dark { 0.35 } else { 0.16 })) })
+    let card = v.style(ui.Style { clip_children: true, ..floating(p, 13.0, true) })
+    v.stack("palette", ui.Box { h: .Fill, style: layer }) { mut v =>
+        v.rect("back", ui.Box { h: .Fill })
+        v.on_click(.Dismiss)
+        v.decorative()
+        at(mut v, "place", (w - wide) / 2.0, 96.0) { mut v => palette_box(s, text, list, pick, from, show, wide, card, p, mut v) }
+    }
+}
+
+/// Suggestions under the caret of the SQL editor.
+priv fn hints(s: State, w: f32, h: f32, p: Pal, mut v: ui.View<Msg>) {
+    if s.hints.len() == 0 { return }
+    let .Some((c, t)) = s.here() else { return }
+    let e = s.conns[c].tabs[t].editor
+    let adv = mono_w(mut v)
+    let (row, _) = e.line_col()
+    let col = char_count(e.text, line_start(e.text, e.caret), e.partial().from)
+    let tall = s.hints.len().to_f32() * 26.0 + 8.0
+    let x = RAIL_W + s.sidebar_w + 1.0 + GUT + col.to_f32() * adv - e.scroll_x - 30.0
+    let y = TOP_H + 1.0 + BAR_H + 1.0 + TOP_PAD + (row + 1).to_f32() * LINE_H - e.scroll_y + 2.0
+    let card = v.style(ui.Style { pad: ui.Insets.all(4.0), ..floating(p, 10.0, false) })
+    // Above the line when there is no room below it.
+    let top = if y + tall > h - 8.0 { y - tall - LINE_H - 4.0 } else { y }
+    at(mut v, "hints", clamp(x, 8.0, w - 300.0), top) { mut v => hint_card(s, p, card, mut v) }
+}
+
+priv fn keys_help(w: f32, p: Pal, mut v: ui.View<Msg>) {
+    let rows: Vec<(str, str)> = [
+        ("Search everything", "⌘K"), ("New query", "⌘T"), ("Run statement", "⌘↩"), ("Run all", "⇧⌘↩"), ("Stop", "⌘."), ("Close tab", "⌘W"), ("Next or previous tab", "⇧⌘]  ⇧⌘["), ("Go to tab 1–9", "⌘1 … ⌘9"), ("Refresh", "⌘R"), ("New connection", "⌘N"), ("Open SQLite file", "⌘O")
+        ("Filter rows", "⌘F"), ("Edit cell", "↩ or type"), ("Edit in a larger box", "⇧↩"), ("Set to NULL", "⌥⌫"), ("Delete rows", "⌫"), ("Duplicate row", "⌘D"), ("Commit changes or save query", "⌘S"), ("Row details", "Space or ⌘I"), ("Open the referenced row", "⌘ click"), ("Row menu", "⌃ click"), ("Comment lines", "⌘/")
+    ]
+    sheet(mut v, 660.0, w, p) { mut v => key_card(rows, p, mut v) }
+}
+
+priv fn toasts(s: State, w: f32, h: f32, p: Pal, mut v: ui.View<Msg>) {
+    if s.toasts.len() == 0 { return }
+    let _ = w
+    let layer = v.style(ui.Style { overlay: true, blocks_input: false })
+    v.col("toasts", ui.Box { h: .Fixed(h), align: .Center, justify: .End, gap: 8.0, pad: ui.Insets { left: 40.0, top: 0.0, right: 40.0, bottom: 44.0 }, style: layer }) { mut v =>
+        for t in s.toasts {
+            let c = match t.tone { .Good => p.green, .Bad => p.red, .Info => p.accent }
+            let st = v.style(ui.Style { blocks_input: false, pad: ui.Insets.xy(14.0, 9.0), fade_enter: true, fade_exit: true, ..floating(p, 10.0, false) })
+            v.row("t${t.id}", ui.Box { w: .Hug, max_w: 560.0, align: .Center, gap: 8.0, style: st }) { mut v =>
+                sym_bold(mut v, "i", match t.tone { .Good => "checkmark.circle.fill", .Bad => "exclamationmark.triangle.fill", .Info => "info.circle.fill" }, 12.0, 1u8, c)
+                txt(mut v, "t", preview(t.text), 12.5, ui.FACE_MEDIUM, p.text)
+            }
+        }
+    }
+}
+
+priv fn hint_rows(s: State, p: Pal, mut v: ui.View<Msg>) {
+    for i in 0..s.hints.len() {
+        let k = s.hints[i]
+        let st = v.style(ui.Style { bg: if i == s.hint { .Some(p.sel) } else { .None }, hover_bg: .Some(if i == s.hint { p.sel } else { p.hover }), pressed_bg: .Some(p.press), radius: 5.0, pad: ui.Insets.xy(7.0, 0.0) })
+        v.row_ix(i, ui.Box { h: .Fixed(26.0), align: .Center, gap: 7.0, style: st }) { mut v =>
+            v.on_click(.PickHint(i))
+            sym(mut v, "i", match k.kind { .Column => "character.textbox", .Table => "tablecells", .Keyword => "textformat.abc" }, 10.5, match k.kind { .Column => p.accent, .Table => p.green, .Keyword => p.faint })
+            line(mut v, "t", k.text, 12.0, ui.FACE_MONO, p.text)
+            if !k.note.is_empty() { txt(mut v, "n", k.note, 11.0, ui.FACE_REGULAR, p.faint) }
+        }
+    }
+}
+
+priv fn key_columns(rows: Vec<(str, str)>, p: Pal, mut v: ui.View<Msg>) {
+    for k in 0..2u64 {
+        v.col_ix(k, ui.Box { gap: 0.0 }) { mut v =>
+            for i in k * 11..(k + 1) * 11 {
+                v.row_ix(i, ui.Box { h: .Fixed(27.0), align: .Center }) { mut v =>
+                    line(mut v, "a", rows[i].0, 12.5, ui.FACE_REGULAR, p.dim)
+                    txt(mut v, "b", rows[i].1, 12.5, ui.FACE_MEDIUM, p.text)
+                }
+            }
+        }
+    }
+}
+
+priv fn menu_rows(list: Vec<Entry>, tall: f32, p: Pal, mut v: ui.View<Msg>) {
+    v.scroll("s", ui.Box { h: .Fixed(tall), pad: ui.Insets.all(6.0) }) { mut v =>
+        if list.len() == 0 { note(mut v, "none", "Nothing to choose from.", p) }
+        for i in 0..list.len() {
+            if list[i].split { v.col("sp$i", ui.Box { h: .Fixed(9.0), justify: .Center }) { mut v => hline(mut v, "l", p) } }
+            entry_row(mut v, i, list[i], false, 28.0, p, .PickMenu(i))
+        }
+    }
+}
+
+priv fn palette_card(s: State, text: str, list: Vec<Entry>, pick: u64, from: u64, show: u64, p: Pal, mut v: ui.View<Msg>) {
+    v.key(.Escape, ui.Mods {}, .Dismiss)
+    v.row("find", ui.Box { h: .Fixed(48.0), align: .Center, gap: 8.0, pad: ui.Insets.xy(14.0, 0.0) }) { mut v =>
+        sym(mut v, "i", "magnifyingglass", 14.0, p.faint)
+        let clear = ui.Color.clear()
+        let st = v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_REGULAR), bg: .Some(clear), hover_bg: .Some(clear), pressed_bg: .Some(clear), border: .Some(clear), pressed_border: .Some(clear), color: .Some(if text.is_empty() { p.faint } else { p.text }), caret_ink: .Some(p.accent), pad: ui.Insets.xy(2.0, 0.0) })
+        v.stack("in", ui.Box { h: .Fixed(INPUT_H) }) { mut v =>
+            v.field("f", if s.cur is .Some(_) { "Find a table, query or action" } else { "Find a connection or action" }, text, ui.FieldSpec { h: .Fixed(INPUT_H), style: st }, |move x| .PaletteText(move x))
+            v.on_key(.Down, ui.Mods {}, .PaletteMove(1))
+            v.on_key(.Up, ui.Mods {}, .PaletteMove(-1))
+            v.on_key(.Enter, ui.Mods {}, .PaletteGo(.None))
+        }
+    }
+    hline(mut v, "l", p)
+    v.col("list", ui.Box { pad: ui.Insets.all(6.0) }) { mut v =>
+        if list.len() == 0 { note(mut v, "none", "Nothing matches “$text”.", p) }
+        for i in from..min_u64(list.len(), from + show) { entry_row(mut v, i, list[i], i == pick, 34.0, p, .PaletteGo(.Some(i))) }
+    }
+}
+
+priv fn value_card(s: State, cols: Vec<Column>, col: u64, locked: bool, wide: f32, h: f32, p: Pal, mut v: ui.View<Msg>) {
+    v.row("h", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+        txt(mut v, "t", if col < cols.len() { cols[col].name } else { "" }, 15.0, ui.FACE_SEMIBOLD, p.text)
+        line(mut v, "ty", if col < cols.len() { std.text.ascii_lower_str(cols[col].ty) } else { "" }, 12.0, ui.FACE_REGULAR, p.faint)
+        btn_with(mut v, "copy", "doc.on.doc", "Copy", "", .Quiet, p, .CopyText(s.value.text.clone()))
+    }
+    let box = v.style(code_box(p))
+    let tall = clamp(h - 300.0, 120.0, 380.0)
+    v.col("box", ui.Box { h: .Fixed(tall), style: box }) { mut v => editor_view(s.value, .None, s.pressed, wide - 40.0, tall, p, mut v) }
+    buttons(mut v) { mut v =>
+        if locked { btn(mut v, "no", "Close", .Primary, p, .Dismiss) }
+        else {
+            btn(mut v, "null", "Set to NULL", .Quiet, p, .SetNull)
+            v.space()
+            btn(mut v, "no", "Cancel", .Plain, p, .Dismiss)
+            btn_with(mut v, "yes", "", "Done", "⌘↩", .Primary, p, .SaveBig)
+        }
+    }
+    if !locked { v.key(.Enter, ui.Mods { cmd: true }, .SaveBig) }
+}
+
+priv fn port_field(q: Profile, p: Pal, mut v: ui.View<Msg>) {
+    v.col("port", ui.Box { w: .Fixed(84.0) }) { mut v =>
+        input(mut v, "in", "Port", q.port, "${q.engine.default_port()}", false, p, |move x| .Field(.Port, move x))
+    }
+}
+
+priv fn color_dots(q: Profile, p: Pal, mut v: ui.View<Msg>) {
+    for i in 0..COLORS {
+        let on = q.color == i
+        let ring = v.style(ui.Style { radius: 11.0, border: .Some(if on { p.text } else { ui.Color.clear() }), border_w: 1.5 })
+        v.row_ix(i, ui.Box { w: .Fixed(22.0), h: .Fixed(22.0), align: .Center, justify: .Center, style: ring }) { mut v =>
+            v.on_click(.PickColor(i))
+            let dot = v.style(ui.Style { bg: .Some(hue(i)), radius: 7.0 })
+            v.rect("d", ui.Box { w: .Fixed(14.0), h: .Fixed(14.0), style: dot })
+        }
+    }
+}
+
+priv fn hint_card(s: State, p: Pal, card: ui.StyleId, mut v: ui.View<Msg>) {
+    v.col("card", ui.Box { w: .Fixed(290.0), style: card }) { mut v => hint_rows(s, p, mut v) }
+}
+
+priv fn key_card(rows: Vec<(str, str)>, p: Pal, mut v: ui.View<Msg>) {
+    txt(mut v, "t", "Keyboard shortcuts", 15.0, ui.FACE_SEMIBOLD, p.text)
+    v.row("cols", ui.Box { gap: 36.0 }) { mut v => key_columns(rows, p, mut v) }
+    buttons(mut v) { mut v => btn(mut v, "ok", "Done", .Primary, p, .Dismiss) }
+}
+
+priv fn menu_card(list: Vec<Entry>, wide: f32, tall: f32, card: ui.StyleId, p: Pal, mut v: ui.View<Msg>) {
+    v.col("card", ui.Box { w: .Fixed(wide), h: .Fixed(tall), style: card }) { mut v => menu_rows(list, tall, p, mut v) }
+}
+
+priv fn confirm_card(k: Confirm, p: Pal, mut v: ui.View<Msg>) {
+    txt(mut v, "t", k.title, 15.0, ui.FACE_SEMIBOLD, p.text)
+    let st = ink(mut v, 13.0, ui.FACE_REGULAR, p.dim)
+    v.text_box("b", k.body, .Fill, .Hug, st)
+    if k.then is .Run { stmts } {
+        let code = v.style(ui.Style { pad: ui.Insets.all(10.0), ..code_box(p) })
+        v.col("code", ui.Box { max_h: 120.0, style: code, gap: 3.0 }) { mut v =>
+            for i in 0..min_u64(stmts.len(), 5) { line(mut v, "${i}", preview(stmts[i]), 11.5, ui.FACE_MONO, p.text) }
+        }
+    }
+    buttons(mut v) { mut v =>
+        btn(mut v, "no", "Cancel", .Plain, p, .Dismiss)
+        btn(mut v, "yes", k.button, .Danger, p, .Yes)
+    }
+}
+
+priv fn palette_box(s: State, text: str, list: Vec<Entry>, pick: u64, from: u64, show: u64, wide: f32, card: ui.StyleId, p: Pal, mut v: ui.View<Msg>) {
+    v.col("card", ui.Box { w: .Fixed(wide), style: card }) { mut v => palette_card(s, text, list, pick, from, show, p, mut v) }
+}
+
+priv fn form_card(f: Form, q: Profile, p: Pal, mut v: ui.View<Msg>) {
+    txt(mut v, "t", if f.existing { "Edit connection" } else { "New connection" }, 15.0, ui.FACE_SEMIBOLD, p.text)
+    segments(mut v, "engine", ["SQLite", "MySQL", "PostgreSQL"], match q.engine { .Sqlite => 0, .Mysql => 1, .Postgres => 2 }, true, p, |i| .PickEngine(i))
+    labeled(mut v, "name", "Name", p) { mut v =>
+        input(mut v, "in", "Name", q.name, "Shown in the sidebar", false, p, |move x| .Field(.Name, move x))
+    }
+    labeled(mut v, "color", "Color", p) { mut v => color_dots(q, p, mut v) }
+    if q.engine is .Sqlite {
+        labeled(mut v, "path", "File", p) { mut v =>
+            input(mut v, "in", "File", q.path, "/path/to/database.sqlite", false, p, |move x| .Field(.Path, move x))
+            btn(mut v, "pick", "Choose…", .Plain, p, .FormBrowse)
+        }
+    } else {
+        labeled(mut v, "host", "Host", p) { mut v =>
+            input(mut v, "in", "Host", q.host, "127.0.0.1", false, p, |move x| .Field(.Host, move x))
+            port_field(q, p, mut v)
+        }
+        labeled(mut v, "user", "User", p) { mut v => input(mut v, "in", "User", q.user, if q.engine is .Mysql { "root" } else { "postgres" }, false, p, |move x| .Field(.User, move x)) }
+        labeled(mut v, "pass", "Password", p) { mut v => secret(mut v, f.password, p) }
+        labeled(mut v, "db", "Database", p) { mut v => input(mut v, "in", "Database", q.database, "Optional", false, p, |move x| .Field(.Database, move x)) }
+    }
+    labeled(mut v, "opts", "", p) { mut v =>
+        check(mut v, "ro", "Read-only", q.read_only, p, .FlipReadOnly)
+        if q.engine is .Postgres { check(mut v, "tls", "Require TLS", q.tls, p, .FlipTls) }
+        if q.engine is .Sqlite { check(mut v, "new", "Create the file if it's missing", f.create, p, .FlipCreate) }
+    }
+    if !f.note.is_empty() {
+        let c = if f.ok { p.green } else { p.red }
+        let st = v.style(ui.Style { bg: .Some(c.with_alpha(0.12)), radius: 6.0, pad: ui.Insets.xy(10.0, 8.0) })
+        v.row("note", ui.Box { gap: 8.0, style: st }) { mut v =>
+            sym(mut v, "i", if f.ok { "checkmark.circle.fill" } else { "exclamationmark.triangle.fill" }, 12.0, c)
+            let t = ink(mut v, 12.5, ui.FACE_REGULAR, c)
+            v.text_box("t", f.note, .Fill, .Hug, t)
+        }
+    }
+    buttons(mut v) { mut v =>
+        btn(mut v, "test", if f.testing { "Testing…" } else { "Test" }, .Quiet, p, if f.testing { .Nop } else { .FormTest })
+        v.space()
+        btn(mut v, "no", "Cancel", .Quiet, p, .Dismiss)
+        btn(mut v, "save", "Save", .Plain, p, .FormSave(false))
+        btn(mut v, "go", "Connect", .Primary, p, .FormSave(true))
+    }
+    v.key(.Enter, ui.Mods {}, .FormSave(true))
+}

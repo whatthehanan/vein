@@ -1,0 +1,87 @@
+namespace vein
+
+priv fn people() -> TableInfo {
+    TableInfo { schema: "", name: "people", columns: [
+        ColumnInfo { name: "id", ty: "INTEGER", pk: true }, ColumnInfo { name: "name", ty: "TEXT" }, ColumnInfo { name: "age", ty: "INT" }] }
+}
+
+priv fn page() -> Grid {
+    Grid.of(ResultSet {
+        cols: [Column { name: "id", kind: .Number }, Column { name: "name" }, Column { name: "age", kind: .Number }]
+        rows: [[.Some("1"), .Some("Ann"), .None], [.Some("2"), .Some("Bo"), .Some("9")], [.Some("3"), .Some("Cy"), .Some("7")]]
+    }, [])
+}
+
+test "staged edits become one statement a row, keyed on the original id" {
+    let g = page()
+    g.set_value(0, 1, .Some("O'Hara"))
+    g.set_value(0, 0, .Some("10"))
+    g.set_value(1, 2, .None)
+    g.select(2, 0, false)
+    g.toggle_delete()
+    assert g.pending() == 3
+    let sql = g.changes(people(), .Sqlite)
+    assert sql.len() == 3
+    assert sql[0] == "DELETE FROM \"people\" WHERE \"id\" = 3"
+    assert sql[1] == "UPDATE \"people\" SET \"name\" = 'O''Hara', \"id\" = 10 WHERE \"id\" = 1"
+    assert sql[2] == "UPDATE \"people\" SET \"age\" = NULL WHERE \"id\" = 2"
+}
+
+test "setting a value back drops the edit, deleting twice undoes it" {
+    let g = page()
+    g.set_value(0, 1, .Some("X"))
+    g.set_value(0, 1, .Some("Ann"))
+    assert g.pending() == 0
+    g.select(0, 0, false)
+    g.select(1, 0, true)
+    g.toggle_delete()
+    assert g.pending() == 2
+    g.toggle_delete()
+    assert g.pending() == 0
+}
+
+test "added rows insert only what was filled in, and dropping one renumbers the rest" {
+    let g = page()
+    g.add_row(.None, people())
+    g.add_row(.Some(1), people())
+    assert g.rows() == 5
+    g.select(3, 0, false)
+    g.toggle_delete()
+    let sql = g.changes(people(), .Mysql)
+    assert sql.len() == 1 && sql[0] == "INSERT INTO `people` (`name`, `age`) VALUES ('Bo', 9)"
+    let h = page()
+    h.add_row(.None, people())
+    assert h.changes(people(), .Mysql)[0] == "INSERT INTO `people` () VALUES ()"
+    assert h.changes(people(), .Sqlite)[0] == "INSERT INTO \"people\" DEFAULT VALUES"
+}
+
+test "tables without a key are not editable" {
+    let t = people()
+    assert edit_block(t, page(), false, .Table) == ""
+    assert !edit_block(t, page(), true, .Table).is_empty()
+    assert !edit_block(t, page(), false, .View).is_empty()
+    t.columns[0].pk = false
+    assert !edit_block(t, page(), false, .Table).is_empty()
+}
+
+test "filters, sorting and paging" {
+    let f: Vec<Filter> = [Filter { col: "name", value: "50%_o'x" }, Filter { col: "age", op: .AtLeast, value: "3" }, Filter { col: "id", op: .Is }]
+    assert page_sql(people(), f, Sort { col: "age", desc: true }, 2, 100, .Sqlite)
+        == "SELECT * FROM \"people\" WHERE \"name\" LIKE '%50!%!_o''x%' ESCAPE '!' AND \"age\" >= 3 ORDER BY \"age\" DESC, \"id\" LIMIT 100 OFFSET 200"
+    assert active_filters(people(), f, .Sqlite) == 2
+    let one = Filter { col: "id", op: .OneOf, value: "1, 2,x" }
+    assert one.sql(.Number, .Postgres) == "\"id\" IN (1, 2, 'x')"
+    assert Filter { col: "name", op: .Starts, value: "A" }.sql(.Text, .Postgres) == "CAST(\"name\" AS TEXT) ILIKE 'A%' ESCAPE '!'"
+    assert grouped(1234567) == "1,234,567" && grouped(12) == "12"
+}
+
+test "the grid scrolls just far enough to show the focused cell" {
+    let g = page()
+    g.view_h = 52.0
+    g.view_w = 100.0
+    g.step(0, 0, false)
+    g.step(2, 2, false)
+    assert g.y == 26.0
+    assert g.col_at(1.0) == .Some(0u64)
+    assert g.col_at(99999.0) == .None
+}

@@ -1,0 +1,187 @@
+/// The data grid. Only the visible rows and columns are declared, so size never matters.
+namespace vein
+
+/// Draws a tab's current grid in a `w` by `h` area.
+pub fn grid_view(s: State, c: u64, t: u64, w: f32, h: f32, p: Pal, mut v: ui.View<Msg>) {
+    let tab = s.conns[c].tabs[t]
+    let g = tab.grids[tab.at]
+    let body_h = clamp(h - HEAD_H, 0.0, 1.0e6)
+    let cells_w = clamp(w - GUTTER_W, 0.0, 1.0e6)
+    // The visible columns, and how much of the first one is scrolled away.
+    let first = 0u64
+    let skip = g.x
+    while first < g.widths.len() && skip >= g.widths[first] { skip -= g.widths[first]; first += 1 }
+    let last = first
+    let across: f32 = -skip
+    while last < g.widths.len() && across < cells_w { across += g.widths[last]; last += 1 }
+
+    let clip = v.style(ui.Style { clip_children: true })
+    v.col("grid", ui.Box { h: .Fixed(h), style: clip }) { mut v =>
+        grid_head(tab, g, s.resizing is .Some(_), first, last, skip, p, mut v)
+        v.stack("area", ui.Box { h: .Fixed(body_h), style: clip }) { mut v =>
+            v.stack("body", ui.Box { h: .Fixed(body_h), style: clip }) { mut v =>
+                grid_rows(tab, g, first, last, skip, body_h, p, mut v)
+                column_lines(g, first, last, skip, p, mut v)
+            }
+            v.on_input { move e =>
+                match e.kind {
+                    .Down { clicks, .. } => .Send(.Grid(.Down { x: e.x, y: e.y, clicks, mods: e.mods }, e.rect.w, e.rect.h))
+                    .Move => if s.pressed { .Send(.Grid(.Drag { y: e.y }, e.rect.w, e.rect.h)) } else { .Pass }
+                    .Up { .. } | .Cancel => .Send(.Released)
+                    .Wheel { dx, dy, .. } => .Send(.Grid(.Wheel { dx, dy }, e.rect.w, e.rect.h))
+                    .Key { key, .. } => if grid_wants(key, e.mods) { .Send(.Grid(.Key { key, mods: e.mods }, e.rect.w, e.rect.h)) } else { .Pass }
+                    .Text { text } => .Send(.Grid(.Text(text.clone()), e.rect.w, e.rect.h))
+                    _ => .Pass
+                }
+            }
+            if g.editing { cell_field(g, p, mut v) }
+            scroll_marks(g, cells_w, body_h, p, mut v)
+        }
+    }
+}
+
+priv fn grid_head(tab: Tab, g: Grid, sizing: bool, first: u64, last: u64, skip: f32, p: Pal, mut v: ui.View<Msg>) {
+    let bar = v.style(ui.Style { bg: .Some(p.raised), clip_children: true })
+    let clip = v.style(ui.Style { clip_children: true })
+    v.row("head", ui.Box { h: .Fixed(HEAD_H), style: bar }) { mut v =>
+        gap_w(mut v, GUTTER_W)
+        v.row("cols", ui.Box { h: .Fixed(HEAD_H), style: clip }) { mut v =>
+            for i in first..last {
+                let wide = g.widths[i]
+                // Part of the first column is out of view: end-aligned, so it slides under the edge.
+                v.col_ix(i, ui.Box { w: .Fixed(if i == first { wide - skip } else { wide }), h: .Fixed(HEAD_H), align: .End, style: clip }) { mut v =>
+                    v.row("c", ui.Box { w: .Fixed(wide), h: .Fixed(HEAD_H), align: .Center, justify: if g.set.cols[i].kind is .Number { .End } else { .Start }, gap: 4.0, pad: ui.Insets.xy(9.0, 0.0) }) { mut v =>
+                        let name = g.set.cols[i].name
+                        let pk = false
+                        for k in tab.info.columns { if k.name == name && k.pk { pk = true } }
+                        if tab.kind is .Table && pk { sym_bold(mut v, "pk", "key.fill", 9.0, 2u8, p.amber) }
+                        if tab.is_reference(i) { sym_bold(mut v, "fk", "arrow.up.right", 8.5, 2u8, p.accent) }
+                        // Only as wide as it is, so numbers end under it and the arrow stays beside it.
+                        if text_w(name) * 1.05 + 58.0 <= wide { txt(mut v, "n", name, 12.0, ui.FACE_SEMIBOLD, p.text) } else { line(mut v, "n", name, 12.0, ui.FACE_SEMIBOLD, p.text) }
+                        if tab.sort.col == name && !name.is_empty() { sym_bold(mut v, "s", if tab.sort.desc { "chevron.down" } else { "chevron.up" }, 9.0, 2u8, p.accent) }
+                    }
+                }
+            }
+        }
+    }
+    v.on_input { move e =>
+        match e.kind {
+            .Down { clicks, .. } => .Send(.Head(e.x, clicks))
+            .Move => if sizing { .Send(.HeadDrag(e.x)) } else { .Pass }
+            .Up { .. } | .Cancel => .Send(.HeadUp)
+            .Wheel { dx, .. } => .Send(.Grid(.Wheel { dx, dy: 0.0 }, 0.0, 0.0))
+            _ => .Pass
+        }
+    }
+}
+
+priv fn grid_rows(tab: Tab, g: Grid, first: u64, last: u64, skip: f32, h: f32, p: Pal, mut v: ui.View<Msg>) {
+    let top = (g.y / ROW_H).to_u64()
+    let cut = g.y - top.to_f32() * ROW_H
+    let count = ((h + cut) / ROW_H).to_u64() + 1
+    let clip = v.style(ui.Style { clip_children: true })
+    let cell = ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(p.text), pad: ui.Insets.xy(9.0, 0.0) }
+    let plain = v.style(cell)
+    let number = v.style(ui.Style { font: ui.Font.aligned(12.5, ui.FACE_REGULAR, .Right), ..cell })
+    let quiet = v.style(ui.Style { color: .Some(p.dim), ..cell })
+    // Text taller than 2.2 times its size stops being centered, so 12 is the smallest that fits a row.
+    let null = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(p.faint.with_alpha(0.75)), ..cell })
+    let struck = v.style(ui.Style { color: .Some(p.red.with_alpha(0.65)), ..cell })
+    let struck_number = v.style(ui.Style { font: ui.Font.aligned(12.5, ui.FACE_REGULAR, .Right), color: .Some(p.red.with_alpha(0.65)), ..cell })
+    let gut = v.style(ui.Style { font: ui.Font.aligned(12.0, ui.FACE_REGULAR, .Right), color: .Some(p.faint), pad: ui.Insets { left: 0.0, top: 0.0, right: 10.0, bottom: 0.0 } })
+    let changed = v.style(ui.Style { bg: .Some(p.amber.with_alpha(if p.dark { 0.09 } else { 0.24 })) })
+    let focus = v.style(ui.Style { bg: .Some(p.panel), border: .Some(p.accent), border_w: 1.5, radius: 2.0 })
+    let focus_changed = v.style(ui.Style { bg: .Some(ui.Color.over_srgb(p.panel, p.amber, 0.2)), border: .Some(p.accent), border_w: 1.5, radius: 2.0 })
+    let offset = tab.page * PAGE
+    v.col("rows", ui.Box { h: .Fixed(h), style: clip }) { mut v =>
+        for r in top..top + count {
+            if r >= g.rows() { break }
+            let gone = g.is_deleted(r)
+            let bg: Option<ui.Color> = if gone { .Some(p.red.with_alpha(if p.dark { 0.06 } else { 0.14 })) } else if g.is_selected(r) { .Some(p.sel) } else if g.is_added(r) { .Some(p.green.with_alpha(if p.dark { 0.05 } else { 0.16 })) } else if r % 2 == 1 { .Some(p.stripe) } else { .None }
+            let row_st = v.style(ui.Style { bg, clip_children: true })
+            v.row_ix(r, ui.Box { h: .Fixed(if r == top { ROW_H - cut } else { ROW_H }), align: .End, style: row_st }) { mut v =>
+                v.text_box("#", if g.is_added(r) { "+" } else { "${offset + r + 1}" }, .Fixed(GUTTER_W), .Fixed(ROW_H), gut)
+                v.row("cells", ui.Box { h: .Fixed(ROW_H), style: clip }) { mut v =>
+                    for i in first..last {
+                        let wide = g.widths[i]
+                        let part = if i == first { wide - skip } else { wide }
+                        let value = g.value(r, i)
+                        let kind = g.set.cols[i].kind
+                        let edited = g.is_edited(r, i)
+                        let here = g.active && r == g.row && i == g.col
+                        let unset = g.is_added(r) && !edited
+                        let st = if gone { if kind is .Number { struck_number } else { struck } } else if value is .None { null } else if kind is .Number { number } else if kind is .Json | .Blob | .Time { quiet } else { plain }
+                        let shown = match value { .None => if unset { "default" } else { "NULL" }, .Some(x) => preview(x) }
+                        let arrow = here && value is .Some(_) && tab.is_reference(i)
+                        if part == wide && !edited && !here { v.text_box("${i}", shown, .Fixed(wide), .Fixed(ROW_H), st) }
+                        else {
+                            v.col_ix(i, ui.Box { w: .Fixed(part), h: .Fixed(ROW_H), align: .End, style: clip }) { mut v =>
+                                v.row("c", ui.Box { w: .Fixed(wide), h: .Fixed(ROW_H), align: .Center, style: if here && edited { focus_changed } else if here { focus } else if edited { changed } else { ui.StyleId.none() } }) { mut v =>
+                                    v.text_box("t", shown, .Fixed(if arrow { wide - 22.0 } else { wide }), .Fixed(ROW_H), st)
+                                    if arrow { sym(mut v, "go", "arrow.up.right.square", 11.0, p.accent) }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The start of a value on one line.
+pub fn preview(x: str) -> str {
+    let cut = x.len() > 300
+    let end = if cut { 300u64 } else { x.len() }
+    while end < x.len() && end > 0 && (x.byte(end) & 0xC0u8) == 0x80u8 { end -= 1 }
+    let t = slice_text(x, 0, end)
+    if t.contains("\n") || t.contains("\t") || t.contains("\r") { t.replace("\r", "").replace("\n", " ⏎ ").replace("\t", " ") } else { t }
+}
+
+priv fn column_lines(g: Grid, first: u64, last: u64, skip: f32, p: Pal, mut v: ui.View<Msg>) {
+    let faint = fill(mut v, p.line.scale_alpha(0.6))
+    v.row("lines", ui.Box { h: .Fill }) { mut v =>
+        gap_w(mut v, GUTTER_W - 1.0)
+        v.rect("g", ui.Box { w: .Fixed(1.0), h: .Fill, style: faint })
+        for i in first..last {
+            v.row_ix(i, ui.Box { w: .Fixed(if i == first { g.widths[i] - skip } else { g.widths[i] }), h: .Fill, justify: .End }) { mut v =>
+                v.rect("l", ui.Box { w: .Fixed(1.0), h: .Fill, style: faint })
+            }
+        }
+    }
+}
+
+/// The text field over the cell being edited.
+priv fn cell_field(g: Grid, p: Pal, mut v: ui.View<Msg>) {
+    let x = GUTTER_W + g.col_x(g.col) - g.x
+    let y = g.row.to_f32() * ROW_H - g.y
+    let w = clamp(g.widths[g.col], 140.0, 420.0)
+    let st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), bg: .Some(p.float), hover_bg: .Some(p.float), pressed_bg: .Some(p.float), color: .Some(p.text), caret_ink: .Some(p.accent), border: .Some(p.accent), pressed_border: .Some(p.accent), border_w: 1.5, radius: 2.0, pad: ui.Insets.xy(9.0, 0.0), shadow_blur: 10.0, shadow_dy: 2.0, shadow_alpha: 0.25 })
+    at(mut v, "edit", x, y) { mut v =>
+        v.field("cell", "Cell value", g.draft, ui.FieldSpec { w: .Fixed(w), h: .Fixed(ROW_H), style: st }, |move x| .Draft(move x))
+        v.on_key(.Enter, ui.Mods {}, .DraftDone(1, 0))
+        v.on_key(.Tab, ui.Mods {}, .DraftDone(0, 1))
+        v.on_key(.Tab, ui.Mods { shift: true }, .DraftDone(0, -1))
+        v.on_key(.Escape, ui.Mods {}, .DraftDrop)
+    }
+}
+
+/// Thin bars showing where the view is. They appear only when there is more to see.
+priv fn scroll_marks(g: Grid, w: f32, h: f32, p: Pal, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { bg: .Some(p.text.with_alpha(if p.dark { 0.12 } else { 0.35 })), radius: 3.0 })
+    let tall = g.rows().to_f32() * ROW_H + 24.0
+    if tall > h && h > 40.0 {
+        let len = clamp(h * h / tall, 28.0, h)
+        let y = (h - len) * clamp(g.y / (tall - h), 0.0, 1.0)
+        at(mut v, "sv", GUTTER_W + w - 9.0, y) { mut v => v.rect("m", ui.Box { w: .Fixed(5.0), h: .Fixed(len), style: st }) }
+    }
+    let wide = g.total_w() + 80.0
+    if g.total_w() > w && w > 40.0 {
+        let len = clamp(w * w / wide, 28.0, w)
+        let x = (w - len) * clamp(g.x / (wide - w), 0.0, 1.0)
+        at(mut v, "sh", GUTTER_W + x, h - 9.0) { mut v => v.rect("m", ui.Box { w: .Fixed(len), h: .Fixed(5.0), style: st }) }
+    }
+}
+
+/// Fixed empty space in a row.
+pub fn gap_w(mut v: ui.View<Msg>, w: f32) { v.rect("pad", ui.Box { w: .Fixed(w), h: .Fixed(1.0) }) }

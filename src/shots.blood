@@ -1,0 +1,68 @@
+/// Scripted states for `--shot NAME`, used to look at every screen without clicking through it.
+/// The connections come from the settings file, in order.
+namespace vein
+
+/// Runs one named step list against the state so far.
+pub fn scenario(name: str) -> Vec<str> {
+    match name {
+        "home" => []
+        "form" => ["form"]
+        "empty" => ["open"]
+        "table" => ["open", "orders", "pick"]
+        "edit" => ["open", "orders", "edits"]
+        "filter" => ["open", "orders", "filter"]
+        "structure" => ["open", "orders", "structure"]
+        "ddl" => ["open", "orders", "ddl"]
+        "query" => ["open", "customers", "orders", "query"]
+        "hints" => ["open", "hints"]
+        "fail" => ["open", "bad"]
+        "danger" => ["open", "danger"]
+        "palette" => ["open", "customers", "palette"]
+        "multi" => ["open", "customers", "second", "orders"]
+        "menu" => ["open", "orders", "menu"]
+        "value" => ["open", "orders", "pick", "value"]
+        "keys" => ["open", "keys"]
+        "refused" => ["refused"]
+        // Anything else is a list of steps, such as "open,orders,pick".
+        parts => [x.clone() for x in parts.split(",")]
+    }
+}
+
+priv fn object(s: State, name: str) -> Msg {
+    if s.cur is .Some(c) { for i in 0..s.conns[c].catalog.objects.len() { if s.conns[c].catalog.objects[i].name == name { return .OpenObject(i) } } }
+    .Nop
+}
+
+priv fn click(row: u64, x: f32, clicks: u32) -> Msg {
+    .Grid(.Down { x, y: row.to_f32() * ROW_H + 5.0, clicks, mods: ui.Mods {} }, 900.0, 600.0)
+}
+
+pub fn script(s: State, part: str) -> Vec<Msg> {
+    match part {
+        "open" => [.OpenProfile(s.saved.profiles[0].id.clone())]
+        "second" => [.OpenProfile(s.saved.profiles[1].id.clone())]
+        "refused" => [.OpenProfile(s.saved.profiles[2].id.clone())]
+        "form" => [.NewProfile, .PickEngine(1), .Field(.Name, "Production"), .Field(.User, "app"), .Field(.Password, "hunter2"), .PickColor(3), .FlipReadOnly]
+        "pick" => [click(4, 260.0, 1), .FlipInspector]
+        "edits" => [click(2, 330.0, 1), .PasteCell("refunded"), click(5, 200.0, 1), .DeleteRows, .AddRow, .PasteCell("9001"), click(3, 330.0, 1), .EditCell]
+        "filter" => [.FlipFilters, .FilterCol(0, "status"), .FilterText(0, "ship"), .AddFilter, .FilterCol(1, "total"), .FilterOp(1, 4), .FilterText(1, "100"), .ApplyFilters, .SortCol(4)]
+        "structure" => [.PickPane(1)]
+        "ddl" => [.PickPane(2)]
+        "query" => [.OpenText("-- Best customers this year\nSELECT c.name, count(*) AS orders, round(sum(o.total), 2) AS spent\nFROM customers c\nJOIN orders o ON o.customer_id = c.id\nWHERE o.status <> 'cancelled'\nGROUP BY c.id\nORDER BY spent DESC\nLIMIT 50;\n\nSELECT status, count(*) FROM orders GROUP BY status;"), .Run(true), .PickResult(0), .Editor(.Down { line: 2, col: 4, clicks: 1, shift: false }, 900.0, 250.0)]
+        "hints" => [.OpenText("SELECT o.id, o.\nFROM orders o"), .Editor(.Down { line: 0, col: 15, clicks: 1, shift: false }, 900.0, 600.0), .Editor(.Text("c"), 900.0, 600.0)]
+        "bad" => [.OpenText("SELECT nope FROM customers;"), .Run(false)]
+        "danger" => [.OpenText("DELETE FROM orders;"), .Run(false)]
+        "palette" => [.Palette, .PaletteText("or")]
+        "menu" => [click(3, 200.0, 1), .OpenMenu(Menu { what: .Rows, x: 700.0, y: 200.0 })]
+        "value" => [.EditBig]
+        "keys" => [.Shortcuts]
+        "light" => [.FlipTheme]
+        "paste" => [click(2, 330.0, 1), .PasteCell("refunded")]
+        "delete" => [click(5, 200.0, 1), .DeleteRows]
+        "add" => [.AddRow]
+        "cell" => [click(3, 330.0, 1), .EditCell]
+        "top" => [.Grid(.Wheel { dx: 0.0, dy: -999999.0 }, 0.0, 0.0)]
+        "first" => [.OpenObject(0)]
+        name => if name.starts_with("db:") { [.PickSchema(slice_text(name, 3, name.len()))] } else { [object(s, name)] }
+    }
+}

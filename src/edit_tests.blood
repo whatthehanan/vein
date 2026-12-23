@@ -1,0 +1,78 @@
+namespace vein
+
+priv fn typed(s: str) -> Editor {
+    let e = Editor {}
+    let i = 0u64
+    while i < s.len() { e.insert(slice_text(s, i, next_char(s, i))); i = next_char(s, i) }
+    e
+}
+
+test "typing undoes as one step and redoes" {
+    let e = typed("select")
+    e.insert(" ")
+    e.insert("1")
+    e.undo_last()
+    assert e.text == "select "
+    e.undo_last()
+    e.undo_last()
+    assert e.text == ""
+    e.redo_last()
+    assert e.text == "select" && e.caret == 6
+}
+
+test "brackets and quotes close themselves and are stepped over" {
+    let e = typed("f(")
+    assert e.text == "f()" && e.caret == 2
+    e.insert(")")
+    assert e.text == "f()" && e.caret == 3
+    let q = typed("a = 'x'")
+    assert q.text == "a = 'x'"
+    let d = typed("(")
+    d.backspace(false, false)
+    assert d.text == ""
+    // An apostrophe inside a word stays a single character.
+    assert typed("don't").text == "don't"
+}
+
+test "moves and deletes respect characters, words and lines" {
+    let e = Editor.of("né 日本")
+    e.left(false)
+    e.backspace(false, false)
+    assert e.text == "né 本"
+    e.move_to(e.text.len(), false)
+    e.backspace(true, false)
+    assert e.text == "né "
+    let m = Editor.of("abcdef\nx\nabcdef")
+    m.move_to(5, false)
+    m.vertical(1, false)
+    assert m.caret == 8
+    m.vertical(1, false)
+    assert m.line_col() == (2, 5)
+    m.vertical(5, true)
+    assert m.selected() == "f"
+}
+
+test "indent, outdent, comments and new lines" {
+    let e = Editor.of("a\nb")
+    e.select_all()
+    e.tab(false)
+    assert e.text == "  a\n  b"
+    e.tab(true)
+    assert e.text == "a\nb"
+    e.toggle_comment()
+    assert e.text == "-- a\n-- b"
+    e.toggle_comment()
+    assert e.text == "a\nb"
+    let n = Editor.of("  x")
+    n.newline()
+    assert n.text == "  x\n  "
+}
+
+test "double click picks a word, and the partial word knows its owner" {
+    let e = Editor.of("select u.na from t")
+    e.select_word(2)
+    assert e.selected() == "select"
+    e.move_to(11, false)
+    let p = e.partial()
+    assert p.word == "na" && p.owner == "u" && p.from == 9
+}

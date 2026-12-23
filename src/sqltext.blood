@@ -1,0 +1,282 @@
+/// SQL as text: splitting scripts, quoting, highlighting, formatting. Pure, no I/O.
+namespace vein
+
+@derive(Copy, Eq, Show)
+pub struct Span { pub from: u64, pub to: u64 }
+
+@derive(Copy, Eq, Show)
+pub enum Tok { Space, Word, Keyword, Func, Text, Ident, Number, Comment, Punct }
+
+@derive(Copy, Eq, Show)
+pub struct Token { pub kind: Tok, pub from: u64, pub to: u64 }
+
+const KEYWORDS: str = " select from where and or not in is null as on join left right inner outer full cross natural using group by order having limit offset union all distinct insert into values update set delete create table view index unique primary key foreign references constraint check default drop alter add column rename to if exists begin commit rollback transaction savepoint release case when then else end like ilike glob between asc desc with recursive returning explain analyze query plan pragma show describe use truncate cascade restrict grant revoke trigger procedure function returns language replace conflict do nothing over partition window rows range preceding following unbounded current row except intersect any some collate cast temporary temp true false vacuum attach detach database schema databases tables columns interval lateral fetch first next only for engine auto_increment autoincrement charset comment force ignore straight_join modify change after before each execute call declare "
+
+pub fn is_keyword(word: str) -> bool {
+    if word.is_empty() || word.len() > 20 { return false }
+    KEYWORDS.contains(" ${std.text.ascii_lower_str(word)} ")
+}
+
+priv fn is_word_start(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c >= 128
+}
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+pub fn is_word_byte(c: u8) -> bool { is_word_start(c) || is_digit(c) || c == '$' }
+priv fn is_space(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' }
+
+/// End of a quoted run opening at `at`. A doubled quote stays inside; `esc` honours backslashes.
+priv fn quoted_end(b: [u8], at: u64, esc: bool) -> u64 {
+    let q = b[at]
+    let i = at + 1
+    while i < b.len() {
+        if esc && b[i] == '\\' { i += 2; continue }
+        if b[i] == q {
+            if i + 1 < b.len() && b[i + 1] == q { i += 2; continue }
+            return i + 1
+        }
+        i += 1
+    }
+    b.len()
+}
+
+/// Length of a `$tag$` opener at `at`, or 0.
+priv fn dollar_tag(b: [u8], at: u64) -> u64 {
+    if at > 0 && is_word_byte(b[at - 1]) { return 0 }
+    let i = at + 1
+    if i < b.len() && is_digit(b[i]) { return 0 }
+    while i < b.len() {
+        if b[i] == '$' { return i + 1 - at }
+        if !is_word_byte(b[i]) { return 0 }
+        i += 1
+    }
+    0
+}
+
+priv fn dollar_end(b: [u8], at: u64, n: u64) -> u64 {
+    let i = at + n
+    while i + n <= b.len() {
+        if b[i] == '$' && std.slice.eq(b[i..i + n], b[at..at + n]) { return i + n }
+        i += 1
+    }
+    b.len()
+}
+
+/// Splits `sql` into tokens that cover every byte.
+pub fn lex(sql: str, engine: Engine) -> Vec<Token> {
+    let b: [u8] = sql
+    let out: Vec<Token> = []
+    let i: u64 = 0
+    let n = b.len()
+    while i < n {
+        let c = b[i]
+        let from = i
+        let next: u8 = if i + 1 < n { b[i + 1] } else { 0 }
+        let kind: Tok = .Punct
+        if is_space(c) {
+            while i < n && is_space(b[i]) { i += 1 }
+            kind = .Space
+        } else if (c == '-' && next == '-') || (c == '#' && engine is .Mysql) {
+            while i < n && b[i] != '\n' { i += 1 }
+            kind = .Comment
+        } else if c == '/' && next == '*' {
+            i += 2
+            while i < n && !(b[i] == '*' && i + 1 < n && b[i + 1] == '/') { i += 1 }
+            i = std.num.min(i + 2, n)
+            kind = .Comment
+        } else if c == '\'' {
+            i = quoted_end(b, i, engine is .Mysql)
+            kind = .Text
+        } else if c == '"' {
+            i = quoted_end(b, i, engine is .Mysql)
+            kind = if engine is .Mysql { Tok.Text } else { Tok.Ident }
+        } else if c == '`' {
+            i = quoted_end(b, i, false)
+            kind = .Ident
+        } else if c == '$' && engine is .Postgres && dollar_tag(b, i) > 0 {
+            i = dollar_end(b, i, dollar_tag(b, i))
+            kind = .Text
+        } else if is_digit(c) || (c == '.' && is_digit(next)) {
+            while i < n && (is_word_byte(b[i]) || b[i] == '.') { i += 1 }
+            kind = .Number
+        } else if is_word_start(c) {
+            while i < n && is_word_byte(b[i]) { i += 1 }
+            let w = std.text.from_utf8_lossy(b[from..i])
+            kind = if is_keyword(w) { Tok.Keyword } else if i < n && b[i] == '(' { Tok.Func } else { Tok.Word }
+        } else {
+            i += 1
+        }
+        if i > n { i = n }
+        out.push(Token { kind, from, to: i })
+    }
+    out
+}
+
+pub fn slice_text(s: str, from: u64, to: u64) -> str {
+    let b: [u8] = s
+    let hi = std.num.min(to, b.len())
+    if from >= hi { return "" }
+    std.text.from_utf8_lossy(b[from..hi])
+}
+
+/// The statements of a script, without their `;`. Blank and comment-only pieces are dropped, and
+/// a trigger's `BEGIN ... END` body stays in one piece.
+pub fn split(sql: str, engine: Engine) -> Vec<Span> {
+    let toks = lex(sql, engine)
+    let b: [u8] = sql
+    let out: Vec<Span> = []
+    let start: Option<u64> = .None
+    let last: u64 = 0
+    let words: u64 = 0
+    let creating = false
+    let body = false
+    let depth: u64 = 0
+    for t in toks {
+        if t.kind is .Space | .Comment { continue }
+        if t.kind is .Punct && b[t.from] == ';' && depth == 0 {
+            if start is .Some(s) { out.push(Span { from: s, to: last }) }
+            start = .None
+            words = 0
+            creating = false
+            body = false
+            continue
+        }
+        if start is .None { start = .Some(t.from) }
+        last = t.to
+        if t.kind is .Keyword | .Word {
+            let w = std.text.ascii_lower_str(slice_text(sql, t.from, t.to))
+            if words == 0 { creating = w == "create" }
+            if creating && words < 8 && (w == "trigger" || w == "procedure" || w == "function" || w == "event") { body = true }
+            if body {
+                if w == "begin" || w == "case" { depth += 1 }
+                if w == "end" && depth > 0 { depth -= 1 }
+            }
+            words += 1
+        }
+    }
+    if start is .Some(s) { out.push(Span { from: s, to: last }) }
+    out
+}
+
+/// The statement the caret is in, or the closest one before it.
+pub fn statement_at(spans: Vec<Span>, caret: u64) -> Option<Span> {
+    let best: Option<Span> = .None
+    for s in spans {
+        if s.from <= caret || best is .None { best = .Some(s) }
+    }
+    best
+}
+
+/// The lower-cased first keyword of a statement.
+pub fn first_word(sql: str, engine: Engine) -> str {
+    for t in lex(sql, engine) {
+        if t.kind is .Keyword | .Word | .Func { return std.text.ascii_lower_str(slice_text(sql, t.from, t.to)) }
+    }
+    ""
+}
+
+priv fn has_word(sql: str, engine: Engine, word: str) -> bool {
+    for t in lex(sql, engine) {
+        if t.kind is .Keyword | .Word && std.text.ascii_lower_str(slice_text(sql, t.from, t.to)) == word { return true }
+    }
+    false
+}
+
+/// Why a statement deserves a confirmation, or "".
+pub fn danger(sql: str, engine: Engine) -> str {
+    let w = first_word(sql, engine)
+    if w == "drop" { return "This drops an object and everything in it." }
+    if w == "truncate" { return "This empties the whole table." }
+    if (w == "delete" || w == "update") && !has_word(sql, engine, "where") {
+        return if w == "delete" { "This DELETE has no WHERE, so it removes every row." } else { "This UPDATE has no WHERE, so it changes every row." }
+    }
+    ""
+}
+
+/// True for statements that change the list of tables or their columns.
+pub fn changes_schema(sql: str, engine: Engine) -> bool {
+    let w = first_word(sql, engine)
+    w == "create" || w == "drop" || w == "alter" || w == "rename" || w == "attach" || w == "detach" || w == "use"
+}
+
+pub fn quote_ident(name: str, engine: Engine) -> str {
+    if engine is .Mysql { "`${name.replace("`", "``")}`" } else { "\"${name.replace("\"", "\"\"")}\"" }
+}
+
+pub fn quote_text(s: str, engine: Engine) -> str {
+    let t = s.replace("'", "''")
+    if engine is .Mysql { "'${t.replace("\\", "\\\\")}'" } else { "'$t'" }
+}
+
+pub fn is_plain_number(s: str) -> bool {
+    let b: [u8] = s
+    let i: u64 = if b.len() > 0 && b[0] == '-' { 1 } else { 0 }
+    let digits: u64 = 0
+    let dots: u64 = 0
+    while i < b.len() {
+        if is_digit(b[i]) { digits += 1 } else if b[i] == '.' { dots += 1 } else { return false }
+        i += 1
+    }
+    digits > 0 && dots <= 1
+}
+
+/// A value as a SQL literal.
+pub fn literal(value: Option<str>, kind: Kind, engine: Engine) -> str {
+    let .Some(s) = value else { return "NULL" }
+    if kind is .Number && is_plain_number(s) { return s.clone() }
+    if kind is .Bool && (s == "0" || s == "1" || s == "true" || s == "false") && !(engine is .Postgres) { return s.clone() }
+    if kind is .Blob && s.starts_with("0x") && !(engine is .Postgres) {
+        return "X'${slice_text(s, 2, s.len())}'"
+    }
+    quote_text(s, engine)
+}
+
+pub fn table_ref(schema: str, table: str, engine: Engine) -> str {
+    if schema.is_empty() || engine is .Sqlite { return quote_ident(table, engine) }
+    "${quote_ident(schema, engine)}.${quote_ident(table, engine)}"
+}
+
+/// Uppercases keywords and starts each clause on its own line.
+pub fn format_sql(sql: str, engine: Engine) -> str {
+    let out = ""
+    let depth: u64 = 0
+    let fresh = true
+    let gap = false
+    let prev = ""
+    let b: [u8] = sql
+    for t in lex(sql, engine) {
+        if t.kind is .Space { gap = true; continue }
+        let raw = slice_text(sql, t.from, t.to)
+        let low = std.text.ascii_lower_str(raw)
+        let text = if t.kind is .Keyword { std.text.ascii_upper_str(raw) } else { raw.clone() }
+        let c = b[t.from]
+        let clause = t.kind is .Keyword && depth == 0 && breaks_line(low, prev)
+        if clause && !fresh { out.push("\n"); fresh = true; gap = false }
+        if t.kind is .Keyword && depth == 0 && (low == "and" || low == "or") && prev != "between" && !fresh {
+            out.push("\n  ")
+            fresh = true
+        }
+        if gap && !fresh && c != ',' && c != ';' && c != ')' { out.push(" ") }
+        out.push(text)
+        gap = false
+        fresh = false
+        if t.kind is .Punct {
+            if c == '(' { depth += 1; fresh = true }
+            if c == ')' && depth > 0 { depth -= 1 }
+            if c == ',' { gap = true }
+            if c == ';' { out.push("\n\n"); fresh = true; depth = 0 }
+        }
+        if t.kind is .Comment && c != '/' { out.push("\n"); fresh = true }
+        if t.kind is .Keyword { if low != "and" || prev != "between" { prev = low.clone() } else { prev = "" } }
+    }
+    out.trim()
+}
+
+priv fn breaks_line(w: str, prev: str) -> bool {
+    if w == "from" { return prev != "delete" }
+    if w == "join" { return !(" left right inner outer full cross natural ".contains(" $prev ") && !prev.is_empty()) }
+    if w == "select" || w == "where" || w == "group" || w == "having" || w == "limit" || w == "union" || w == "values" || w == "returning" { return true }
+    if w == "order" { return true }
+    if w == "left" || w == "right" || w == "inner" || w == "cross" || w == "full" { return true }
+    w == "set" && prev == "update"
+}

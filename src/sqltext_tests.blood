@@ -1,0 +1,66 @@
+namespace vein
+
+priv fn pieces(sql: str, e: Engine) -> Vec<str> {
+    [slice_text(sql, s.from, s.to) for s in split(sql, e)]
+}
+
+test "split keeps semicolons inside strings, comments and dollar quotes" {
+    let a = pieces("select ';' ; -- no; \n select 2;;", .Sqlite)
+    assert a.len() == 2
+    assert a[0] == "select ';'"
+    assert a[1] == "select 2"
+    let p = pieces("do $$$$ begin; end $$$$; select 1", .Postgres)
+    assert p.len() == 2
+    assert p[1] == "select 1"
+    assert pieces("select 'a\\'; b'; select 2", .Mysql).len() == 2
+}
+
+test "split keeps a trigger body together" {
+    let t = pieces("create trigger t after insert on a begin update a set x = case when 1 then 2 end; delete from b; end; select 1", .Sqlite)
+    assert t.len() == 2
+    assert t[1] == "select 1"
+    assert pieces("begin; insert into a values (1); commit;", .Sqlite).len() == 3
+}
+
+test "statement_at finds the one under the caret" {
+    let sql = "select 1; select 2; select 3"
+    let s = split(sql, .Sqlite)
+    assert statement_at(s, 12) == .Some(Span { from: 10, to: 18 })
+    assert statement_at(s, 0) == .Some(Span { from: 0, to: 8 })
+    assert statement_at(s, 28) == .Some(Span { from: 20, to: 28 })
+}
+
+test "danger flags unbounded writes only" {
+    assert !danger("delete from t", .Mysql).is_empty()
+    assert !danger("update t set a = 'where'", .Mysql).is_empty()
+    assert danger("delete from t where id = 1", .Mysql).is_empty()
+    assert !danger("/* x */ drop table t", .Mysql).is_empty()
+    assert danger("select * from t", .Mysql).is_empty()
+}
+
+test "quoting survives hostile names and values" {
+    assert quote_ident("a\"b", .Sqlite) == "\"a\"\"b\""
+    assert quote_ident("a`b", .Mysql) == "`a``b`"
+    assert quote_text("it's", .Postgres) == "'it''s'"
+    assert quote_text("a\\'", .Mysql) == "'a\\\\'''"
+    assert literal(.None, .Text, .Mysql) == "NULL"
+    assert literal(.Some("12.5"), .Number, .Mysql) == "12.5"
+    assert literal(.Some("1; drop"), .Number, .Mysql) == "'1; drop'"
+}
+
+test "format puts clauses on their own lines" {
+    let f = format_sql("select a, b from t left join u on t.id=u.id where a between 1 and 2 and b = 3 order by a", .Sqlite)
+    assert f == "SELECT a, b\nFROM t\nLEFT JOIN u ON t.id=u.id\nWHERE a BETWEEN 1 AND 2\n  AND b = 3\nORDER BY a"
+}
+
+test "lex covers every byte" (seed: u64, mut random: std.Tape) {
+    let sql = ""
+    let parts: [str; 9] = ["select ", "'a", "\"", "`", "-- x\n", "/*", "é", "$$a$", "1.5;"]
+    for _ in 0..random.pick(12) { sql.push(parts[random.pick(9)]) }
+    let at: u64 = 0
+    for t in lex(sql, .Postgres) {
+        assert t.from == at && t.to > t.from
+        at = t.to
+    }
+    assert at == sql.len()
+}

@@ -1,0 +1,127 @@
+/// SQLite through the system `libsqlite3`, so files behave exactly as they do everywhere else.
+namespace vein
+
+/// Handles are opaque addresses. SQLite is opened in serialized mode, so `interrupt` may be
+/// called from the UI thread while a worker is stepping.
+pub shareable extern service SqliteSys {
+    priv fn open(path: std.ffi.CStr, @ptr mut out: [u64], flags: i32, vfs: Option<std.ffi.CStr>) -> i32 = "sqlite3_open_v2"
+    priv fn close(db: u64) -> i32 = "sqlite3_close_v2"
+    priv fn errmsg(db: u64) -> std.ffi.CStr = "sqlite3_errmsg"
+    priv fn busy_timeout(db: u64, ms: i32) -> i32 = "sqlite3_busy_timeout"
+    fn interrupt(db: u64) = "sqlite3_interrupt"
+    priv fn prepare(db: u64, @ptr sql: [u8], n: i32, @ptr mut out: [u64], @ptr mut tail: [u64]) -> i32 = "sqlite3_prepare_v2"
+    priv fn step(st: u64) -> i32 = "sqlite3_step"
+    priv fn finalize(st: u64) -> i32 = "sqlite3_finalize"
+    priv fn column_count(st: u64) -> i32 = "sqlite3_column_count"
+    priv fn column_name(st: u64, i: i32) -> std.ffi.CStr = "sqlite3_column_name"
+    priv fn column_decltype(st: u64, i: i32) -> Option<std.ffi.CStr> = "sqlite3_column_decltype"
+    priv fn column_type(st: u64, i: i32) -> i32 = "sqlite3_column_type"
+    priv fn column_text(st: u64, i: i32) -> u64 = "sqlite3_column_text"
+    priv fn column_blob(st: u64, i: i32) -> u64 = "sqlite3_column_blob"
+    priv fn column_bytes(st: u64, i: i32) -> i32 = "sqlite3_column_bytes"
+    priv fn changes(db: u64) -> i32 = "sqlite3_changes"
+    priv fn total_changes(db: u64) -> i32 = "sqlite3_total_changes"
+    priv fn copy(@ptr mut dst: [u8], src: u64, n: std.ffi.CSize) -> u64 = "memcpy"
+}
+
+priv const SQLITE_ROW: i32 = 100
+priv const SQLITE_DONE: i32 = 101
+/// Longest blob shown in full; larger ones show their size.
+pub const BLOB_SHOWN: u64 = 65536
+
+priv fn sqlite_message(db: u64) -> str needs { SqliteSys } {
+    SqliteSys.errmsg(db).to_str() ?? "unknown SQLite error"
+}
+
+pub fn sqlite_open(path: str, read_only: bool, create: bool) -> u64 needs { SqliteSys } fails { DbError } {
+    let flags: i32 = if read_only { 0x10001 } else if create { 0x10006 } else { 0x10002 }
+    let out: [u64; 1] = [0]
+    let rc: i32 = provide { std.mem.Arena } {
+        let c = std.ffi.CStr.from_str(path) catch { _ => fail DbError { message: "The path contains a NUL byte." } }
+        SqliteSys.open(c, mut out, flags, .None)
+    }
+    if rc != 0 {
+        let why = if out[0] == 0 { "out of memory" } else { sqlite_message(out[0]) }
+        if out[0] != 0 { let _ = SqliteSys.close(out[0]) }
+        fail DbError { message: "Can't open $path: $why" }
+    }
+    let _ = SqliteSys.busy_timeout(out[0], 5000)
+    out[0]
+}
+
+pub fn sqlite_close(db: u64) needs { SqliteSys } { let _ = SqliteSys.close(db) }
+
+pub fn hex_blob(b: [u8]) -> str {
+    if b.len() > BLOB_SHOWN { return "(${b.len()} bytes)" }
+    let digits: [u8; 16] = b"0123456789ABCDEF"
+    let out = std.bytes.Bytes.with_capacity(b.len() * 2 + 2)
+    out.push_str("0x")
+    for x in b {
+        out.push_byte(digits[(x >> 4).to_u64()])
+        out.push_byte(digits[(x & 15).to_u64()])
+    }
+    out.into_str_lossy()
+}
+
+priv fn sqlite_bytes(addr: u64, n: u64) -> Vec<u8> needs { SqliteSys } {
+    let v: Vec<u8> = Vec.filled(n, 0u8)
+    if n > 0 && addr != 0 { let _ = SqliteSys.copy(mut v.items.slice_mut(0, n), addr, std.ffi.CSize.from_u64(n)) }
+    v
+}
+
+priv fn sqlite_cell(st: u64, i: i32) -> Option<str> needs { SqliteSys } {
+    let t = SqliteSys.column_type(st, i)
+    if t == 5 { return .None }
+    // Fetch the pointer before the length: the conversion it triggers can change the length.
+    let addr = if t == 4 { SqliteSys.column_blob(st, i) } else { SqliteSys.column_text(st, i) }
+    let bytes = sqlite_bytes(addr, SqliteSys.column_bytes(st, i).to_u64())
+    if t == 4 { .Some(hex_blob(bytes)) } else { .Some(std.text.from_utf8_lossy(bytes)) }
+}
+
+/// Runs one statement and keeps at most `limit` rows.
+pub fn sqlite_run(db: u64, sql: str, limit: u64) -> ResultSet needs { SqliteSys, std.sys.Clock } {
+    let t0 = std.sys.Clock.now()
+    let out = ResultSet { sql: sql.clone() }
+    let st: [u64; 1] = [0]
+    let tail: [u64; 1] = [0]
+    let bytes: [u8] = sql
+    if bytes.len() == 0 { return out }
+    if SqliteSys.prepare(db, bytes, bytes.len().to_i32(), mut st, mut tail) != 0 {
+        out.error = sqlite_message(db)
+        return out
+    }
+    if st[0] == 0 { return out }
+    let before = SqliteSys.total_changes(db)
+    let n = SqliteSys.column_count(st[0])
+    let i: i32 = 0
+    while i < n {
+        let ty = match SqliteSys.column_decltype(st[0], i) { .Some(c) => std.text.ascii_lower_str(c.to_str() ?? ""), .None => "" }
+        let kind = kind_of(ty)
+        out.cols.push(Column { name: SqliteSys.column_name(st[0], i).to_str() ?? "?", ty: move ty, kind })
+        i += 1
+    }
+    let typed = false
+    loop {
+        let rc = SqliteSys.step(st[0])
+        if rc == SQLITE_DONE { break }
+        if rc != SQLITE_ROW { out.error = sqlite_message(db); break }
+        if out.rows.len() >= limit { out.truncated = true; break }
+        let row: Vec<Option<str>> = Vec.with_capacity(n.to_u64())
+        let c: i32 = 0
+        while c < n {
+            // Expressions have no declared type, so the first row decides how they are drawn.
+            if !typed && out.cols[c.to_u64()].ty.is_empty() {
+                let t = SqliteSys.column_type(st[0], c)
+                out.cols[c.to_u64()].kind = if t == 1 || t == 2 { Kind.Number } else if t == 4 { Kind.Blob } else { Kind.Text }
+            }
+            row.push(sqlite_cell(st[0], c))
+            c += 1
+        }
+        typed = true
+        out.rows.push(move row)
+    }
+    let _ = SqliteSys.finalize(st[0])
+    out.affected = (SqliteSys.total_changes(db) - before).to_i64()
+    out.elapsed_us = (std.sys.Clock.now() - t0) / 1000
+    out
+}

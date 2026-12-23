@@ -1,0 +1,80 @@
+/// Driver tests against real engines. SQLite always runs; the servers run when their variable is
+/// set: VEIN_TEST_MYSQL="host:port:user:password:database", VEIN_TEST_PG likewise.
+namespace vein
+
+bundle LiveSys = { DbSys, std.sys.Host }
+
+priv fn live_profile(var: str, engine: Engine) -> Option<(Profile, str)> needs { std.sys.Env } {
+    let .Some(v) = std.sys.Env.var(var) else { return .None }
+    let f = v.split(":")
+    if f.len() < 5 { return .None }
+    .Some((Profile { engine, host: f[0].clone(), port: f[1].clone(), user: f[2].clone(), database: f[4].clone() }, f[3].clone()))
+}
+
+/// Fails instead of trapping, so the session is still closed.
+priv fn expect(ok: bool, what: str) fails { DbError } {
+    if !ok { fail DbError { message: "$what failed" } }
+}
+
+priv fn check_engine(p: Profile, password: str, create: bool) needs { DbSys } fails { DbError } {
+    let s = session_open(p, password, create)?
+    defer session_close(move s)
+    let e = p.engine
+    let auto = match e { .Sqlite => "integer primary key", .Mysql => "int primary key auto_increment", .Postgres => "serial primary key" }
+    for sql in ["drop table if exists vein_items", "drop table if exists vein_groups"] { let _ = must(mut s, sql)? }
+    let _ = must(mut s, "create table vein_groups (id $auto, name varchar(40) not null)")?
+    let _ = must(mut s, "create table vein_items (id $auto, group_id int references vein_groups(id), title varchar(80) default 'x', price decimal(8,2))")?
+    let _ = must(mut s, "create unique index vein_title on vein_items (title, price)")?
+    let _ = must(mut s, "insert into vein_groups (name) values ('a'), ('b')")?
+    let nasty = "it's \\ a \"test\" ` é 日本"
+    let ins = must(mut s, "insert into vein_items (group_id, title, price) values (1, ${quote_text(nasty, e)}, 12.50), (2, null, null)")?
+    expect(ins.affected == 2, "check 1")?
+    let r = must(mut s, "select id, group_id, title, price from vein_items order by id")?
+    expect(r.rows.len() == 2 && r.cols.len() == 4, "check 2")?
+    expect(r.cell(0, 2) == nasty, "check 3")?
+    expect(r.rows[1][2] is .None, "check 4")?
+    expect(r.cols[3].kind is .Number, "check 5")?
+    let same = must(mut s, "update vein_items set title = ${quote_text(nasty, e)} where id = 1")?
+    expect(same.affected == 1, "check 6")?
+    expect(s.run("selec nope", 10).is_err(), "check 7")?
+    let lim = s.run("select * from vein_items", 1)
+    expect(lim.rows.len() == 1 && lim.truncated, "check 8")?
+    let cat = load_catalog(mut s, "")?
+    expect(cat.objects.find_index({ o => o.name == "vein_items" }) is .Some(_), "check 9")?
+    expect(cat.columns.find_index({ c => c.table == "vein_items" && c.columns.len() == 4 }) is .Some(_), "check 10")?
+    let d = describe(mut s, cat.schema, "vein_items")?
+    expect(d.columns.len() == 4 && d.columns[0].pk && !d.columns[1].pk, "check 11")?
+    expect(d.indexes.find_index({ i => i.name == "vein_title" && i.unique && i.columns == "title, price" }) is .Some(_), "check 12")?
+    expect(d.ddl.contains("vein_items"), "check 13")?
+    // MySQL parses but ignores inline REFERENCES.
+    if !(e is .Mysql) { expect(d.columns[1].fk_table == "vein_groups" && d.columns[1].fk_column == "id", "check 14")? }
+    let _ = must(mut s, "drop table vein_items")?
+    let _ = must(mut s, "drop table vein_groups")?
+}
+
+test "live: sqlite" {
+    provide { LiveSys } { check_engine(Profile { engine: .Sqlite, path: ":memory:" }, "", true)? }
+}
+
+test "live: mysql" {
+    provide { LiveSys } {
+        if live_profile("VEIN_TEST_MYSQL", .Mysql) is .Some((p, pw)) {
+            check_engine(p, pw, false)?
+            let refused = try { let s = session_open(p, "wrong", false)?; session_close(move s); "" } catch { e => e.message.clone() }
+            assert refused.contains("Access denied")
+        }
+    }
+}
+
+test "live: postgres" {
+    provide { LiveSys } {
+        if live_profile("VEIN_TEST_PG", .Postgres) is .Some((p, pw)) { check_engine(p, pw, false)? }
+    }
+}
+
+test "scrambles have the lengths the server expects" {
+    // An empty password sends an empty response.
+    assert native_scramble("", b"12345678901234567890").len() == 0
+    assert native_scramble("secret", b"12345678901234567890").len() == 20
+    assert sha2_scramble("secret", b"12345678901234567890").len() == 32
+}

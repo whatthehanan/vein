@@ -1,0 +1,142 @@
+/// Plain data shared by the drivers, the background workers and the UI.
+namespace vein
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Engine { Sqlite, Mysql, Postgres }
+
+pub fn Engine.label(e: Engine) -> str {
+    match e { .Sqlite => "SQLite", .Mysql => "MySQL", .Postgres => "PostgreSQL" }
+}
+
+pub fn Engine.short(e: Engine) -> str {
+    match e { .Sqlite => "SL", .Mysql => "My", .Postgres => "Pg" }
+}
+
+pub fn Engine.default_port(e: Engine) -> u64 {
+    match e { .Sqlite => 0, .Mysql => 3306, .Postgres => 5432 }
+}
+
+/// A saved connection. The password is never part of it: it lives in the macOS Keychain.
+@derive(Eq, std.Json)
+pub struct Profile {
+    pub id: str = ""
+    pub name: str = ""
+    pub engine: Engine = .Sqlite
+    pub path: str = ""
+    pub host: str = "127.0.0.1"
+    pub port: str = ""
+    pub user: str = ""
+    pub database: str = ""
+    pub tls: bool = false
+    pub read_only: bool = false
+    pub color: u64 = 0
+}
+
+/// Where a profile points, for display.
+pub fn Profile.target(p: Profile) -> str {
+    if p.engine is .Sqlite { return p.path.clone() }
+    let db = if p.database.is_empty() { "" } else { "/${p.database}" }
+    let at = if p.user.is_empty() { "" } else { "${p.user}@" }
+    "${at}${p.host}:${p.port_or_default()}${db}"
+}
+
+pub fn Profile.port_or_default(p: Profile) -> u64 {
+    let n = std.num.parse_u64(p.port.trim()) ?? 0
+    if n == 0 || n > 65535 { p.engine.default_port() } else { n }
+}
+
+/// How a column is drawn, aligned and quoted.
+@derive(Copy, Eq, Show)
+pub enum Kind { Text, Number, Bool, Time, Json, Blob }
+
+pub struct Column {
+    pub name: str
+    pub ty: str = ""
+    pub kind: Kind = .Text
+}
+
+/// The outcome of one statement. `error` is empty when it worked.
+pub struct ResultSet {
+    pub sql: str = ""
+    pub cols: Vec<Column> = []
+    pub rows: Vec<Vec<Option<str>>> = []
+    pub affected: i64 = 0
+    pub elapsed_us: u64 = 0
+    pub truncated: bool = false
+    pub error: str = ""
+}
+
+pub fn ResultSet.failed(sql: str, message: str) -> ResultSet {
+    ResultSet { sql: sql.clone(), error: message.clone() }
+}
+
+pub fn ResultSet.is_err(r: ResultSet) -> bool { !r.error.is_empty() }
+
+/// The text of a cell, or "" when it is NULL or out of range.
+pub fn ResultSet.cell(r: ResultSet, row: u64, col: u64) -> str {
+    if row >= r.rows.len() || col >= r.rows[row].len() { return "" }
+    match r.rows[row][col] { .Some(s) => s.clone(), .None => "" }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ObjectKind { Table, View }
+
+@derive(Eq)
+pub struct Object {
+    pub name: str
+    pub kind: ObjectKind = .Table
+}
+
+pub struct ColumnInfo {
+    pub name: str
+    pub ty: str = ""
+    pub nullable: bool = true
+    pub default: Option<str> = .None
+    pub pk: bool = false
+    pub extra: str = ""
+    /// "table.column" this column references, or "".
+    pub fk_table: str = ""
+    pub fk_column: str = ""
+}
+
+pub struct IndexInfo {
+    pub name: str
+    pub unique: bool = false
+    pub columns: str = ""
+}
+
+pub struct TableInfo {
+    pub schema: str = ""
+    pub name: str = ""
+    pub columns: Vec<ColumnInfo> = []
+    pub indexes: Vec<IndexInfo> = []
+    pub ddl: str = ""
+}
+
+/// Column names of a table, for autocomplete.
+pub struct TableColumns {
+    pub table: str
+    pub columns: Vec<str> = []
+}
+
+pub struct Catalog {
+    pub version: str = ""
+    pub schema: str = ""
+    pub schemas: Vec<str> = []
+    pub objects: Vec<Object> = []
+    pub columns: Vec<TableColumns> = []
+}
+
+pub struct DbError { pub message: str }
+
+pub fn kind_of(ty: str) -> Kind {
+    let t = std.text.ascii_lower_str(ty)
+    if t.contains("json") { return .Json }
+    if t.contains("bool") { return .Bool }
+    if t.contains("blob") || t.contains("binary") || t.contains("bytea") { return .Blob }
+    if t.contains("interval") || t.contains("point") { return .Text }
+    if t.contains("int") || t.contains("real") || t.contains("floa") || t.contains("doub")
+        || t.contains("dec") || t.contains("num") || t.contains("serial") || t.contains("money") { return .Number }
+    if t.contains("date") || t.contains("time") || t.contains("year") { return .Time }
+    .Text
+}

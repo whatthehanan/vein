@@ -1,0 +1,337 @@
+/// The two kinds of tab: a table and a query.
+namespace vein
+
+pub fn tab_view(s: State, c: u64, t: u64, w: f32, h: f32, p: Pal, mut v: ui.View<Msg>) {
+    if s.conns[c].tabs[t].kind is .Table { table_tab(s, c, t, w, h, p, mut v) } else { query_tab(s, c, t, w, h, p, mut v) }
+}
+
+priv fn table_tab(s: State, c: u64, t: u64, w: f32, h: f32, p: Pal, mut v: ui.View<Msg>) {
+    let tab = s.conns[c].tabs[t]
+    let engine = s.conns[c].profile.engine
+    let pending = tab.grids[0].pending()
+    let locked = tab.locked(s.conns[c].profile.read_only)
+    let used = active_filters(tab.info, tab.filters, engine)
+    let left = h - BAR_H - 1.0 - FOOT_H
+    v.row("bar", ui.Box { h: .Fixed(BAR_H), align: .Center, gap: 8.0, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+        segments(mut v, "pane", ["Data", "Structure", "DDL"], match tab.pane { .Rows => 0, .Structure => 1, .Ddl => 2 }, false, p, |i| .PickPane(i))
+        if tab.pane is .Rows {
+            btn_with(mut v, "filter", "line.3.horizontal.decrease", if used > 0 { "Filter · $used" } else { "Filter" }, "", if tab.show_filters || used > 0 { .Plain } else { .Quiet }, p, .FlipFilters)
+            v.space()
+            if pending > 0 {
+                txt(mut v, "n", if pending == 1 { "1 row changed" } else { "$pending rows changed" }, 12.0, ui.FACE_MEDIUM, p.amber)
+                btn(mut v, "discard", "Discard", .Quiet, p, .Discard)
+                btn_with(mut v, "commit", "", "Commit", "⌘S", .Primary, p, .Commit)
+            } else if locked.is_empty() {
+                btn_with(mut v, "add", "plus", "Row", "", .Quiet, p, .AddRow)
+            } else if tab.described {
+                sym(mut v, "lock", "lock.fill", 10.0, p.faint)
+                txt(mut v, "why", if s.conns[c].profile.read_only { "Read-only" } else if tab.object is .View { "View" } else { "No primary key" }, 12.0, ui.FACE_REGULAR, p.faint)
+            }
+            menu_btn(mut v, "export", "square.and.arrow.up", "Export", .Export, p)
+        } else { v.space() }
+    }
+    hline(mut v, "l1", p)
+    match tab.pane {
+        .Rows => {
+            let used_h: f32 = 0.0
+            if tab.show_filters && tab.filters.len() > 0 { used_h += filter_rows(tab, p, mut v) }
+            if !tab.error.is_empty() { used_h += error_bar(tab.error, p, mut v) }
+            if tab.ran || tab.grids[0].set.cols.len() > 0 {
+                if tab.grids[0].rows() == 0 && tab.error.is_empty() && !tab.running {
+                    grid_view(s, c, t, w, HEAD_H, p, mut v)
+                    blank(mut v, left - used_h - HEAD_H, "tray", if used > 0 { "No rows match" } else { "No rows yet" }, if used > 0 { "Change or clear the filters to see more." } else { "Rows you add show up here." }, p) { mut v =>
+                        if used > 0 { btn(mut v, "clear", "Clear filters", .Plain, p, .ClearFilters) } else if locked.is_empty() { btn(mut v, "add", "Add a row", .Plain, p, .AddRow) }
+                    }
+                } else { grid_view(s, c, t, w, left - used_h, p, mut v) }
+            } else { waiting(mut v, left - used_h, s, tab, p) }
+        }
+        .Structure => structure(tab, w, left, p, mut v)
+        .Ddl => {
+            let body = v.style(ui.Style { clip_children: true })
+            v.col("ddl", ui.Box { h: .Fixed(left), style: body }) { mut v =>
+                v.scroll("s", ui.Box { h: .Fixed(left), pad: ui.Insets { left: 6.0, top: 10.0, right: 16.0, bottom: 16.0 } }) { mut v =>
+                    let adv = mono_w(mut v)
+                    let toks = lex(tab.info.ddl, engine)
+                    let starts = line_starts(tab.info.ddl)
+                    let k = 0u64
+                    for l in 0..min_u64(starts.len(), 400) {
+                        let a = starts[l]
+                        let b = if l + 1 < starts.len() { starts[l + 1] - 1 } else { tab.info.ddl.len() }
+                        v.row_ix(l, ui.Box { h: .Fixed(LINE_H), pad: ui.Insets { left: 10.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                            while k < toks.len() && toks[k].to <= a { k += 1 }
+                            let i = k
+                            while i < toks.len() && toks[i].from < b {
+                                let from = if toks[i].from > a { toks[i].from } else { a }
+                                let to = if toks[i].to < b { toks[i].to } else { b }
+                                if to > from { piece(mut v, from - a, tab.info.ddl, from, to, a, 0, adv, tok_color(toks[i].kind, p)) }
+                                i += 1
+                            }
+                        }
+                    }
+                }
+                at_right(mut v, left, p, tab.info.ddl)
+            }
+        }
+    }
+    hline(mut v, "l2", p)
+    table_foot(s, tab, p, mut v)
+}
+
+priv fn at_right(mut v: ui.View<Msg>, h: f32, p: Pal, ddl: str) {
+    let st = v.style(ui.Style { overlay: true, blocks_input: false })
+    v.row("copy", ui.Box { h: .Fixed(h), justify: .End, pad: ui.Insets.all(12.0), style: st }) { mut v =>
+        btn_with(mut v, "b", "doc.on.doc", "Copy", "", .Plain, p, .CopyText(ddl.clone()))
+    }
+}
+
+/// Opens a menu under itself, and names itself on hover.
+pub fn menu_btn(mut v: ui.View<Msg>, key: str, icon: str, tip: str, what: MenuOf, p: Pal) {
+    let st = v.style(ui.Style { radius: 6.0, hover_bg: .Some(p.hover), pressed_bg: .Some(p.press) })
+    v.stack(key, ui.Box { w: .Fixed(28.0), h: .Fixed(28.0) }) { mut v =>
+        v.row("b", ui.Box { w: .Fixed(28.0), h: .Fixed(28.0), align: .Center, justify: .Center, style: st }) { mut v =>
+            v.describe(0u8, tip)
+            sym(mut v, "i", icon, 13.0, p.dim)
+        }
+        v.on_input { move e => if e.kind is .Down { .. } { .Send(.OpenMenu(Menu { what, x: e.rect.x, y: e.rect.y + e.rect.h + 4.0 })) } else { .Pass } }
+        let me = v.scope_id().child("b")
+        if v.is_hovered(me) { tooltip(mut v, tip, true, p) }
+    }
+}
+
+/// The look of every button that opens a list of choices.
+pub fn picker_style(p: Pal) -> ui.Style {
+    ui.Style { radius: 6.0, bg: .Some(p.raised), hover_bg: .Some(ui.Color.over_srgb(p.raised, p.text, 0.07)), pressed_bg: .Some(p.press), border: .Some(p.line), border_w: 1.0, pad: ui.Insets.xy(9.0, 0.0) }
+}
+
+/// A button showing the current choice, which opens a menu of the others.
+priv fn picker(mut v: ui.View<Msg>, key: str, label: str, w: f32, what: MenuOf, p: Pal) {
+    let st = v.style(picker_style(p))
+    v.row(key, ui.Box { w: .Fixed(w), h: .Fixed(28.0), align: .Center, gap: 6.0, style: st }) { mut v =>
+        line(mut v, "t", label, 12.5, ui.FACE_REGULAR, p.text)
+        sym(mut v, "i", "chevron.up.chevron.down", 9.0, p.faint)
+    }
+    v.on_input { move e => if e.kind is .Down { .. } { .Send(.OpenMenu(Menu { what, x: e.rect.x, y: e.rect.y + e.rect.h + 4.0 })) } else { .Pass } }
+}
+
+/// Draws the filters and answers how tall they are.
+priv fn filter_rows(tab: Tab, p: Pal, mut v: ui.View<Msg>) -> f32 {
+    let n = tab.filters.len()
+    let h = n.to_f32() * 36.0 + 8.0
+    let st = fill(mut v, p.raised.with_alpha(0.45))
+    v.col("filters", ui.Box { h: .Fixed(h), style: st, pad: ui.Insets.xy(12.0, 4.0) }) { mut v =>
+        for i in 0..n {
+            let f = tab.filters[i]
+            v.row_ix(i, ui.Box { h: .Fixed(36.0), align: .Center, gap: 6.0 }) { mut v =>
+                let word = v.style(ui.Style { font: ui.Font.aligned(12.0, ui.FACE_REGULAR, .Right), color: .Some(p.faint) })
+                v.text_box("w", if i == 0 { "Where" } else { "and" }, .Fixed(42.0), .Fixed(18.0), word)
+                if !(f.op is .Raw) { picker(mut v, "col", if f.col.is_empty() { "Column" } else { f.col }, 170.0, .FilterCol(i), p) }
+                picker(mut v, "op", if f.op is .Raw { "SQL condition" } else { f.op.label() }, 128.0, .FilterOp(i), p)
+                if f.op.takes_value() {
+                    v.col("val", ui.Box { max_w: 420.0 }) { mut v =>
+                        input(mut v, "in", "Filter value", f.value, match f.op { .Raw => "price > 10 AND stock = 0", .OneOf => "a, b, c", _ => "Value" }, f.op is .Raw, p, |move x| .FilterText(i, move x))
+                    }
+                }
+                icon_btn(mut v, "x", "xmark", "Remove", false, false, p, .DropFilter(i))
+                if i == n - 1 {
+                    btn(mut v, "more", "Add", .Quiet, p, .AddFilter)
+                    btn_with(mut v, "go", "", "Apply", "↩", .Plain, p, .ApplyFilters)
+                }
+            }
+        }
+    }
+    hline(mut v, "fl", p)
+    h + 1.0
+}
+
+/// Shows an error above the rows and answers how tall it is.
+priv fn error_bar(text: str, p: Pal, mut v: ui.View<Msg>) -> f32 {
+    let lines = 1u64
+    for i in 0..text.len() { if text.byte(i) == '\n' && lines < 5 { lines += 1 } }
+    let h = 20.0 + lines.to_f32() * 17.0
+    let st = fill(mut v, p.red.with_alpha(0.12))
+    v.row("error", ui.Box { h: .Fixed(h), gap: 8.0, pad: ui.Insets.xy(14.0, 10.0), style: st }) { mut v =>
+        sym(mut v, "i", "exclamationmark.triangle.fill", 11.5, p.red)
+        v.col("t", ui.Box {}) { mut v =>
+            let n = 0u64
+            for l in text.split("\n") { if n < 5 { line(mut v, "${n}", l, 12.0, ui.FACE_MEDIUM, p.red) }; n += 1 }
+        }
+        icon_btn(mut v, "copy", "doc.on.doc", "Copy error", false, true, p, .CopyText(text.clone()))
+    }
+    h
+}
+
+/// A quiet message in the middle of an empty area.
+pub fn blank(mut v: ui.View<Msg>, h: f32, icon: str, title: str, note: str, p: Pal, extra: |mut ui.View<Msg>| -> ()) {
+    v.col("blank", ui.Box { h: .Fixed(clamp(h, 0.0, 1.0e6)), align: .Center, justify: .Center, gap: 8.0 }) { mut v =>
+        sym(mut v, "i", icon, 26.0, p.faint)
+        txt(mut v, "t", title, 14.0, ui.FACE_SEMIBOLD, p.text)
+        txt(mut v, "n", note, 12.5, ui.FACE_REGULAR, p.dim)
+        v.row("x", ui.Box { w: .Hug, gap: 8.0, pad: ui.Insets { left: 0.0, top: 6.0, right: 0.0, bottom: 0.0 } }) { mut v => extra(mut v) }
+    }
+}
+
+/// Fills an area while the first rows are on their way.
+priv fn waiting(mut v: ui.View<Msg>, h: f32, s: State, tab: Tab, p: Pal) {
+    v.col("wait", ui.Box { h: .Fixed(clamp(h, 0.0, 1.0e6)), align: .Center, justify: .Center, gap: 10.0 }) { mut v =>
+        // Quick answers never show a spinner.
+        if tab.running && s.now > tab.started + 250_000_000 {
+            txt(mut v, "t", "Running for ${seconds(s.now - tab.started)}", 12.5, ui.FACE_REGULAR, p.dim)
+            btn_with(mut v, "stop", "stop.fill", "Stop", "⌘.", .Plain, p, .Stop)
+        }
+    }
+}
+
+pub fn seconds(ns: u64) -> str { "${ns / 1_000_000_000}.${(ns / 100_000_000) % 10} s" }
+
+/// Microseconds in the unit that reads best.
+pub fn took(us: u64) -> str {
+    if us < 1000 { "<1 ms" } else if us < 1_000_000 { "${us / 1000} ms" } else { "${us / 1_000_000}.${(us / 10_000) % 100 / 10}${(us / 10_000) % 10} s" }
+}
+
+priv fn table_foot(s: State, tab: Tab, p: Pal, mut v: ui.View<Msg>) {
+    let g = tab.grids[0]
+    v.row("foot", ui.Box { h: .Fixed(FOOT_H), align: .Center, gap: 10.0, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+        if tab.pane is .Rows {
+            let n = g.set.rows.len()
+            let from = tab.page * PAGE
+            let of = match tab.total { .Some(x) => if x > COUNT_MAX { " of ${grouped(COUNT_MAX)}+" } else { " of ${grouped(x)}" }, .None => "" }
+            if tab.ran { txt(mut v, "rows", if n == 0 { "No rows" } else { "${grouped(from + 1)}–${grouped(from + n)}$of rows" }, 11.5, ui.FACE_REGULAR, p.dim) }
+            if g.active && g.first_selected() != g.last_selected() { txt(mut v, "sel", "${g.last_selected() - g.first_selected() + 1} selected", 11.5, ui.FACE_MEDIUM, p.accent) }
+            v.space()
+            if tab.running && s.now > tab.started + 250_000_000 { txt(mut v, "run", "Loading…", 11.5, ui.FACE_REGULAR, p.faint) }
+            else if tab.ran { txt(mut v, "ms", took(g.set.elapsed_us), 11.5, ui.FACE_REGULAR, p.faint) }
+            let pages = tab.pages() ?? 1
+            if pages > 1 || tab.page > 0 {
+                icon_btn(mut v, "prev", "chevron.left", "", false, true, p, .Page(-1))
+                txt(mut v, "pg", "Page ${grouped(tab.page + 1)}${if (tab.total ?? 0) > COUNT_MAX { "" } else { " of ${grouped(pages)}" }}", 11.5, ui.FACE_REGULAR, p.dim)
+                icon_btn(mut v, "next", "chevron.right", "", false, true, p, .Page(1))
+            }
+        } else {
+            txt(mut v, "c", "${tab.info.columns.len()} columns · ${tab.info.indexes.len()} indexes", 11.5, ui.FACE_REGULAR, p.dim)
+        }
+    }
+}
+
+priv fn structure(tab: Tab, w: f32, h: f32, p: Pal, mut v: ui.View<Msg>) {
+    let wide: [f32; 5] = [200.0, 170.0, 80.0, 170.0, 190.0]
+    v.scroll("structure", ui.Box { h: .Fixed(h), pad: ui.Insets { left: 16.0, top: 12.0, right: 16.0, bottom: 20.0 } }) { mut v =>
+        txt(mut v, "h1", "Columns", 13.0, ui.FACE_SEMIBOLD, p.text)
+        v.rect("s1", ui.Box { h: .Fixed(8.0) })
+        head_row(mut v, "ch", ["Name", "Type", "Nullable", "Default", "References"], wide, p)
+        for i in 0..tab.info.columns.len() {
+            let c = tab.info.columns[i]
+            v.row_at("c", i, ui.Box { h: .Fixed(28.0), align: .Center }) { mut v =>
+                v.row("n", ui.Box { w: .Fixed(wide[0]), align: .Center, gap: 5.0 }) { mut v =>
+                    if c.pk { sym(mut v, "k", "key.fill", 9.5, p.amber) } else { gap_w(mut v, 14.5) }
+                    line(mut v, "t", c.name, 12.5, ui.FACE_MEDIUM, p.text)
+                }
+                cell_text(mut v, "ty", std.text.ascii_lower_str(c.ty), wide[1], ui.FACE_MONO, p.func)
+                cell_text(mut v, "nu", if c.nullable { "yes" } else { "no" }, wide[2], ui.FACE_REGULAR, if c.nullable { p.dim } else { p.text })
+                cell_text(mut v, "de", if c.default is .Some(d) { d } else { c.extra }, wide[3], ui.FACE_MONO, p.dim)
+                if !c.fk_table.is_empty() { cell_text(mut v, "fk", "${c.fk_table}.${c.fk_column}", wide[4], ui.FACE_REGULAR, p.accent) }
+            }
+            hline(mut v, "cl${i}", p)
+        }
+        if tab.info.indexes.len() > 0 {
+            v.rect("s2", ui.Box { h: .Fixed(22.0) })
+            txt(mut v, "h2", "Indexes", 13.0, ui.FACE_SEMIBOLD, p.text)
+            v.rect("s3", ui.Box { h: .Fixed(8.0) })
+            head_row(mut v, "ih", ["Name", "Columns", "Unique"], [370.0, 250.0, 80.0, 0.0, 0.0], p)
+            for i in 0..tab.info.indexes.len() {
+                let x = tab.info.indexes[i]
+                v.row_at("i", i, ui.Box { h: .Fixed(28.0), align: .Center }) { mut v =>
+                    cell_text(mut v, "n", x.name, 370.0, ui.FACE_MEDIUM, p.text)
+                    cell_text(mut v, "c", x.columns, 250.0, ui.FACE_MONO, p.dim)
+                    cell_text(mut v, "u", if x.unique { "yes" } else { "no" }, 80.0, ui.FACE_REGULAR, p.dim)
+                }
+                hline(mut v, "il${i}", p)
+            }
+        }
+    }
+}
+
+priv fn head_row(mut v: ui.View<Msg>, key: str, names: Vec<str>, wide: [f32; 5], p: Pal) {
+    v.row(key, ui.Box { h: .Fixed(24.0), align: .Center }) { mut v =>
+        for i in 0..names.len() { cell_text(mut v, "${i}", names[i], wide[i], ui.FACE_REGULAR, p.faint) }
+    }
+    hline(mut v, "${key}l", p)
+}
+
+priv fn cell_text(mut v: ui.View<Msg>, key: str, text: str, w: f32, face: u8, color: ui.Color) {
+    let st = v.style(ui.Style { font: ui.Font.sized(12.0, face), color: .Some(color), pad: ui.Insets { left: 0.0, top: 0.0, right: 10.0, bottom: 0.0 } })
+    v.text_box(key, text, .Fixed(w), .Fixed(20.0), st)
+}
+
+// ---- queries
+
+priv fn query_tab(s: State, c: u64, t: u64, w: f32, h: f32, p: Pal, mut v: ui.View<Msg>) {
+    let tab = s.conns[c].tabs[t]
+    let engine = s.conns[c].profile.engine
+    let left = h - BAR_H - 1.0
+    // Without results yet, the editor gets the whole tab.
+    let ed_h = if tab.ran || tab.running { clamp(tab.split, 90.0, clamp(left - 140.0, 90.0, 1.0e6)) } else { left }
+    v.row("bar", ui.Box { h: .Fixed(BAR_H), align: .Center, gap: 8.0, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+        if tab.running { btn_with(mut v, "stop", "stop.fill", "Stop", "⌘.", .Danger, p, .Stop) }
+        else { btn_with(mut v, "run", "play.fill", if tab.editor.has_selection() { "Run selection" } else { "Run" }, "⌘↩", .Primary, p, .Run(false)) }
+        btn_with(mut v, "all", "", "Run all", "⇧⌘↩", .Quiet, p, .Run(true))
+        v.space()
+        btn_with(mut v, "format", "text.alignleft", "Format", "", .Quiet, p, .Format)
+        btn_with(mut v, "save", "bookmark", if tab.saved_as.is_empty() { "Save" } else { "Update" }, "⌘S", .Quiet, p, .SaveQuery)
+    }
+    hline(mut v, "l1", p)
+    v.col("ed", ui.Box { h: .Fixed(ed_h) }) { mut v => editor_view(tab.editor, .Some(engine), s.pressed, w, ed_h, p, mut v) }
+    if !(tab.ran || tab.running) { return }
+    splitter(mut v, p)
+    let rest = left - ed_h - 7.0 - 34.0
+    results_bar(s, tab, p, mut v)
+    let r = tab.grids[tab.at].set
+    if !tab.ran || (tab.running && s.now > tab.started + 250_000_000) { waiting(mut v, rest, s, tab, p) }
+    else if r.is_err() {
+        v.scroll("err", ui.Box { h: .Fixed(rest), pad: ui.Insets.all(16.0), gap: 6.0 }) { mut v =>
+            v.row("h", ui.Box { align: .Center, gap: 7.0 }) { mut v =>
+                sym(mut v, "i", "exclamationmark.triangle.fill", 13.0, p.red)
+                txt(mut v, "t", "The query failed", 13.0, ui.FACE_SEMIBOLD, p.red)
+            }
+            let n = 0u64
+            for l in r.error.split("\n") { let st = ink(mut v, 12.5, ui.FACE_MONO, p.text); v.text_box("e${n}", l, .Fill, .Hug, st); n += 1 }
+        }
+    } else if r.cols.len() == 0 {
+        blank(mut v, rest, "checkmark.circle", if r.affected == 1 { "1 row affected" } else if r.affected > 1 { "${grouped(r.affected.to_u64())} rows affected" } else { "Done" }, "Finished in ${took(r.elapsed_us)}.", p) { mut _v => }
+    } else { grid_view(s, c, t, w, rest, p, mut v) }
+}
+
+/// The handle between the editor and the results.
+priv fn splitter(mut v: ui.View<Msg>, p: Pal) {
+    let st = v.style(ui.Style { hover_bg: .Some(p.sel) })
+    v.col("split", ui.Box { h: .Fixed(7.0), justify: .Center, style: st }) { mut v =>
+        v.on_drag { e => if e.kind is .Move | .Start { .Some(.SplitDrag(e.y - TOP_H - 1.0 - BAR_H - 1.0)) } else { .None } }
+        hline(mut v, "l", p)
+    }
+}
+
+priv fn results_bar(s: State, tab: Tab, p: Pal, mut v: ui.View<Msg>) {
+    let r = tab.grids[tab.at].set
+    v.row("results", ui.Box { h: .Fixed(34.0), align: .Center, gap: 8.0, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+        if tab.grids.len() > 1 {
+            for i in 0..min_u64(tab.grids.len(), 12) {
+                let on = i == tab.at
+                let bad = tab.grids[i].set.is_err()
+                let st = v.style(ui.Style { radius: 5.0, bg: if on { .Some(p.sel) } else { .None }, hover_bg: .Some(if on { p.sel } else { p.hover }), pad: ui.Insets.xy(8.0, 0.0) })
+                v.row_ix(i, ui.Box { w: .Hug, h: .Fixed(22.0), align: .Center, style: st }) { mut v =>
+                    v.on_click(.PickResult(i))
+                    txt(mut v, "t", "${i + 1}", 11.5, ui.FACE_MEDIUM, if bad { p.red } else if on { p.accent } else { p.dim })
+                }
+            }
+        }
+        if tab.ran && !r.is_err() && r.cols.len() > 0 {
+            txt(mut v, "n", if r.rows.len() == 1 { "1 row" } else { "${grouped(r.rows.len())} rows" }, 12.0, ui.FACE_MEDIUM, p.text)
+            if r.truncated { chip(mut v, "cut", "First ${grouped(QUERY_LIMIT)} shown", p.amber) }
+            txt(mut v, "ms", took(r.elapsed_us), 11.5, ui.FACE_REGULAR, p.faint)
+        }
+        let _ = s
+        // What ran, so results are never mistaken for another statement's.
+        line(mut v, "sql", preview(r.sql), 11.0, ui.FACE_MONO, p.faint)
+        if tab.ran && !r.is_err() && r.cols.len() > 0 { menu_btn(mut v, "export", "square.and.arrow.up", "Export", .Export, p) }
+    }
+    hline(mut v, "rl", p)
+}

@@ -1,0 +1,43 @@
+namespace vein
+
+priv fn sample() -> ResultSet {
+    ResultSet {
+        cols: [Column { name: "id", kind: .Number }, Column { name: "na,me" }]
+        rows: [[.Some("1"), .Some("a \"b\"\nc")], [.Some("007"), .None]]
+    }
+}
+
+test "csv quotes only what needs it" {
+    assert to_csv(sample(), [0, 1], ",", true) == "id,\"na,me\"\n1,\"a \"\"b\"\"\nc\"\n007,\n"
+    assert to_csv(sample(), [1], "\t", false) == "007\t\n"
+}
+
+test "json keeps nulls and refuses invalid numbers" {
+    let j = to_json(sample(), [0, 1])
+    assert j == "[\n  {\"id\": 1, \"na,me\": \"a \\\"b\\\"\\nc\"},\n  {\"id\": \"007\", \"na,me\": null}\n]\n"
+    let _ = std.json.format_pretty(j)?
+}
+
+test "inserts quote for the engine" {
+    assert to_inserts(sample(), [1], "`t`", .Mysql) == "INSERT INTO `t` (`id`, `na,me`) VALUES (007, NULL);\n"
+}
+
+test "saved state survives a round trip and history stays unique" {
+    let s = Saved { profiles: [Profile { id: "x", name: "é", engine: .Mysql, port: "33" }] }
+    s.remember(HistoryItem { sql: "select 1" })
+    s.remember(HistoryItem { sql: "select 1", ms: 4 })
+    assert s.history.len() == 1 && s.history[0].ms == 4
+    let back: Saved = std.json.decode<Saved>(std.json.encode(s))?
+    assert back.profiles[0] == s.profiles[0]
+}
+
+test "a damaged settings file is set aside, not lost" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("VEIN_HOME", "/v")])?) } {
+        std.sys.Fs.make_dir_all(data_dir())?
+        let path = std.path.join(data_dir(), "vein.json")
+        std.sys.write_text(path, "{oops")?
+        let (_, note) = load_saved()
+        assert note.contains("damaged")
+        assert std.sys.Fs.read_text("$path.damaged")? == "{oops"
+    }
+}

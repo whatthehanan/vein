@@ -1,0 +1,343 @@
+/// Everything the window shows, and every message that can change it.
+namespace vein
+
+pub const PAGE: u64 = 500
+pub const QUERY_LIMIT: u64 = 5000
+pub const COLORS: u64 = 8
+
+@derive(Copy, Eq) pub enum Phase { Connecting, Ready, Failed }
+@derive(Copy, Eq) pub enum TabKind { Table, Query }
+@derive(Copy, Eq) pub enum Pane { Rows, Structure, Ddl }
+@derive(Copy, Eq) pub enum Side { Tables, Queries, History }
+/// What a run was for. It travels in the low bits of the request number.
+@derive(Copy, Eq) pub enum Purpose { Query, Page, Count, Commit }
+
+pub struct Tab {
+    pub id: u64
+    pub kind: TabKind = .Query
+    pub title: str = ""
+    // A table tab.
+    pub schema: str = ""
+    pub table: str = ""
+    pub object: ObjectKind = .Table
+    pub info: TableInfo = TableInfo {}
+    pub described: bool = false
+    pub pane: Pane = .Rows
+    pub filters: Vec<Filter> = []
+    pub show_filters: bool = false
+    pub sort: Sort = Sort {}
+    pub page: u64 = 0
+    pub total: Option<u64> = .None
+    // A query tab.
+    pub editor: Editor = Editor {}
+    pub saved_as: str = ""
+    pub split: f32 = 250.0
+    // Results. A table tab has exactly one grid.
+    pub grids: Vec<Grid> = [Grid {}]
+    pub at: u64 = 0
+    /// Only a reply with this number is still wanted.
+    pub seq: u64 = 0
+    pub running: bool = false
+    pub ran: bool = false
+    pub started: u64 = 0
+    pub error: str = ""
+}
+
+pub struct Conn {
+    pub slot: u64
+    /// Told apart from whatever used this slot before.
+    pub gen: u64 = 0
+    pub profile: Profile
+    pub password: str = ""
+    pub phase: Phase = .Connecting
+    pub error: str = ""
+    pub key: CancelKey = CancelKey { engine: .Sqlite, id: 0 }
+    pub catalog: Catalog = Catalog {}
+    pub tabs: Vec<Tab> = []
+    pub active: u64 = 0
+    pub search: str = ""
+    /// Requests sent and not answered yet.
+    pub queued: u64 = 0
+}
+
+@derive(Copy, Eq) pub enum FormField { Name, Path, Host, Port, User, Password, Database }
+
+pub struct Form {
+    pub profile: Profile = Profile {}
+    pub password: str = ""
+    /// The password was read from the Keychain or typed, so it replaces the stored one.
+    pub touched: bool = false
+    pub existing: bool = false
+    pub create: bool = false
+    pub testing: bool = false
+    pub ok: bool = false
+    pub note: str = ""
+}
+
+@derive(Copy, Eq) pub enum MenuOf { Schemas, FilterCol(u64), FilterOp(u64), Export, Profile(u64), Rows, Object(u64), Conn }
+
+pub struct Menu { pub what: MenuOf, pub x: f32, pub y: f32 }
+
+/// Something waiting for a yes.
+pub enum Pending {
+    Run { stmts: Vec<str> }
+    Remove { id: str }
+    CloseTab { at: u64 }
+    CloseConn
+    Quit
+    Forget { name: str }
+}
+
+pub struct Confirm { pub title: str, pub body: str, pub button: str, pub then: Pending }
+
+pub enum Overlay {
+    None
+    Form
+    Palette { text: str, pick: u64 }
+    Confirm(Confirm)
+    Menu(Menu)
+    /// Editing one cell's full text.
+    Value { row: u64, col: u64 }
+    SaveAs { name: str }
+    Shortcuts
+}
+
+@derive(Copy, Eq) pub enum Tone { Info, Good, Bad }
+pub struct Toast { pub id: u64, pub text: str, pub tone: Tone, pub until: u64 }
+
+/// Where keyboard focus should go after the next draw.
+@derive(Copy, Eq) pub enum Focus { Editor, Grid, Cell, Palette, FormFirst, Value, SaveAs, Search, Filter(u64) }
+
+pub struct State {
+    pub saved: Saved = Saved {}
+    pub conns: Vec<Conn> = []
+    /// The open connection on screen, or the home screen.
+    pub cur: Option<u64> = .None
+    pub overlay: Overlay = .None
+    /// Contents of the connection form and the large value editor while they are open.
+    pub form: Form = Form {}
+    pub value: Editor = Editor {}
+    pub side: Side = .Tables
+    pub inspector: bool = false
+    pub sidebar_w: f32 = 232.0
+    pub toasts: Vec<Toast> = []
+    pub hints: Vec<Hint> = []
+    pub hint: u64 = 0
+    pub focus: Option<Focus> = .None
+    /// Column being resized: its index, where the drag started and the width then.
+    pub resizing: Option<(u64, f32, f32)> = .None
+    /// The pointer is down on the grid or an editor, so moving it selects.
+    pub pressed: bool = false
+    pub next_id: u64 = 1
+    /// Monotonic nanoseconds, and seconds since 1970. Refreshed before every message.
+    pub now: u64 = 0
+    pub epoch: i64 = 0
+}
+
+/// Where the pointer or a key hit an editor.
+pub enum Ed {
+    Down { line: u64, col: u64, clicks: u32, shift: bool }
+    Drag { line: u64, col: u64 }
+    Wheel { dx: f32, dy: f32 }
+    Key { key: ui.KeyIn, mods: ui.Mods }
+    Text(str)
+    Paste(str)
+    Focus(bool)
+}
+
+pub enum Gr {
+    Down { x: f32, y: f32, clicks: u32, mods: ui.Mods }
+    Drag { y: f32 }
+    Wheel { dx: f32, dy: f32 }
+    Key { key: ui.KeyIn, mods: ui.Mods }
+    Text(str)
+}
+
+pub enum Msg {
+    Nop, Tick, Quit, FocusNow, Released
+    Home, PickConn(u64), OpenProfile(str), NewProfile, EditProfile(str), CloneProfile(str), RemoveProfile(str), CloseConn, Reconnect, OpenFile
+    Field(FormField, str), PickEngine(u64), PickColor(u64), FlipTls, FlipReadOnly, FlipCreate, FormBrowse, FormTest, FormSave(bool)
+    Dismiss, Yes, OpenMenu(Menu), PickMenu(u64)
+    PickSide(u64), Search(str), OpenObject(u64), PickSchema(str), Refresh, SideDrag(f32)
+    PickTab(u64), CloseTab(u64), NewQuery, StepTab(i64)
+    PickPane(u64), FlipFilters, AddFilter, DropFilter(u64), FilterCol(u64, str), FilterOp(u64, u64), FilterText(u64, str), ApplyFilters, ClearFilters
+    Page(i64), SortCol(u64), AddRow, CopyRow, DeleteRows, Commit, Discard
+    Grid(Gr, f32, f32), Head(f32, u32), HeadDrag(f32), HeadUp, Draft(str), DraftDone(i64, i64), DraftDrop, SetNull, EditCell, EditBig, SaveBig, Follow(u64), PickField(u64)
+    Editor(Ed, f32, f32), PickHint(u64), Run(bool), RunStatement, Stop, Format, SaveQuery, SaveAsText(str), SaveAsDone, SplitDrag(f32), PickResult(u64)
+    OpenText(str), OpenSaved(u64), ForgetSaved(str), ClearHistory
+    FlipInspector, FlipTheme, Palette, PaletteText(str), PaletteMove(i64), PaletteGo(Option<u64>), Shortcuts
+    Export(Format), CopyAs(Format), CopyCell, CopyText(str), PasteCell(str)
+}
+
+/// Work the window loop does on the state's behalf.
+pub enum Fx {
+    Send { slot: u64, req: Req }
+    /// Opens a connection. The password comes from the Keychain unless one is given.
+    Connect { slot: u64, gen: u64, profile: Profile, password: Option<str>, create: bool }
+    Interrupt { db: u64 }
+    Copy { text: str }
+    Paste { editor: bool, w: f32, h: f32 }
+    Persist
+    KeepPassword { id: str, password: str }
+    LoadPassword { id: str }
+    ChooseFile { form: bool }
+    WriteFile { name: str, ext: str, text: str }
+    Quit
+}
+
+pub fn State.id(mut s: State) -> u64 { let n = s.next_id; s.next_id += 1; n }
+
+pub fn State.toast(mut s: State, text: str, tone: Tone) {
+    let life: u64 = if tone is .Bad { 7_000_000_000 } else { 2_600_000_000 }
+    let id = s.id()
+    s.toasts.push(Toast { id, text: text.clone(), tone, until: s.now + life })
+    if s.toasts.len() > 3 { s.toasts.drop_front(1) }
+}
+
+/// Indexes of the connection and tab on screen.
+pub fn State.here(s: State) -> Option<(u64, u64)> {
+    let .Some(c) = s.cur else { return .None }
+    if c >= s.conns.len() || s.conns[c].tabs.len() == 0 { return .None }
+    .Some((c, s.conns[c].active))
+}
+
+pub fn State.waiting(s: State) -> bool {
+    if s.toasts.len() > 0 { return true }
+    if s.form.testing { return true }
+    for c in s.conns { if c.queued > 0 { return true } }
+    false
+}
+
+pub fn Conn.schema(c: Conn) -> str { c.catalog.schema.clone() }
+
+/// Why the grid of this tab can't be edited, or "".
+pub fn Tab.locked(t: Tab, read_only: bool) -> str {
+    if t.kind is .Query { return "Query results are read-only. Open the table to edit its rows." }
+    if !t.described { return "Still loading." }
+    edit_block(t.info, t.grids[0], read_only, t.object)
+}
+
+pub fn Tab.pages(t: Tab) -> Option<u64> {
+    match t.total { .Some(n) => .Some(if n == 0 { 1 } else { (n + PAGE - 1) / PAGE }), .None => .None }
+}
+
+/// The tab holds something that closing would lose.
+pub fn Tab.dirty(t: Tab) -> bool { t.kind is .Table && t.grids[0].pending() > 0 }
+
+/// The objects the sidebar lists, as indexes into the catalog: tables first, best match first
+/// while searching.
+pub fn Conn.listed(c: Conn) -> Vec<u64> {
+    let hits: Vec<(u64, u64)> = []
+    for i in 0..c.catalog.objects.len() {
+        let score = fuzzy(c.catalog.objects[i].name, c.search)
+        if score > 0 { hits.push((score, i)) }
+    }
+    if !c.search.is_empty() { hits.sort_by(|a, b| if a.0 != b.0 { b.0.cmp(a.0) } else { a.1.cmp(b.1) }) }
+    [h.1 for h in hits]
+}
+
+pub struct Entry {
+    pub label: str
+    pub note: str = ""
+    pub icon: str = ""
+    pub msg: Msg = .Nop
+    pub checked: bool = false
+    pub danger: bool = false
+    /// Drawn with a line above it.
+    pub split: bool = false
+}
+
+/// What the open menu offers.
+pub fn State.menu_entries(s: State, what: MenuOf) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    match what {
+        .Schemas => {
+            let .Some(c) = s.cur else { return out }
+            for n in s.conns[c].catalog.schemas { out.push(Entry { label: n.clone(), icon: "cylinder", msg: .PickSchema(n.clone()), checked: n == s.conns[c].catalog.schema }) }
+        }
+        .FilterCol(i) => {
+            let .Some((c, t)) = s.here() else { return out }
+            if i >= s.conns[c].tabs[t].filters.len() { return out }
+            for col in s.conns[c].tabs[t].info.columns { out.push(Entry { label: col.name.clone(), note: std.text.ascii_lower_str(col.ty), msg: .FilterCol(i, col.name.clone()), checked: col.name == s.conns[c].tabs[t].filters[i].col }) }
+        }
+        .FilterOp(i) => {
+            let .Some((c, t)) = s.here() else { return out }
+            if i >= s.conns[c].tabs[t].filters.len() { return out }
+            for k in 0..OPS.len() { out.push(Entry { label: if OPS[k] is .Raw { "SQL condition" } else { OPS[k].label() }, msg: .FilterOp(i, k), checked: OPS[k] == s.conns[c].tabs[t].filters[i].op }) }
+        }
+        .Export => {
+            for f in [Format.Csv, Format.Json, Format.Sql, Format.Markdown] { out.push(Entry { label: "Save as ${f.label()}…", icon: "square.and.arrow.down", msg: .Export(f) }) }
+            for f in [Format.Csv, Format.Json, Format.Sql, Format.Markdown] { out.push(Entry { label: "Copy as ${f.label()}", icon: "doc.on.doc", msg: .CopyAs(f), split: f is .Csv }) }
+        }
+        .Profile(i) => {
+            if i >= s.saved.profiles.len() { return out }
+            let id = s.saved.profiles[i].id.clone()
+            out.push(Entry { label: "Connect", icon: "bolt.horizontal", msg: .OpenProfile(id.clone()) })
+            out.push(Entry { label: "Edit…", icon: "pencil", msg: .EditProfile(id.clone()) })
+            out.push(Entry { label: "Duplicate…", icon: "plus.square.on.square", msg: .CloneProfile(id.clone()) })
+            out.push(Entry { label: "Remove…", icon: "trash", msg: .RemoveProfile(id.clone()), danger: true, split: true })
+        }
+        .Rows => {
+            let .Some((c, t)) = s.here() else { return out }
+            let locked = !s.conns[c].tabs[t].locked(s.conns[c].profile.read_only).is_empty()
+            let g = s.conns[c].tabs[t].grids[s.conns[c].tabs[t].at]
+            out.push(Entry { label: "Copy value", note: "⌘C", icon: "doc.on.doc", msg: .CopyCell })
+            for f in [Format.Csv, Format.Json, Format.Sql, Format.Markdown] { out.push(Entry { label: "Copy rows as ${f.label()}", icon: "doc.on.doc", msg: .CopyAs(f), split: f is .Csv }) }
+            if !locked {
+                out.push(Entry { label: "Edit value…", note: "⇧↩", icon: "pencil", msg: .EditBig, split: true })
+                out.push(Entry { label: "Set to NULL", note: "⌥⌫", icon: "circle.slash", msg: .SetNull })
+                out.push(Entry { label: "Duplicate row", note: "⌘D", icon: "plus.square.on.square", msg: .CopyRow })
+                out.push(Entry { label: if g.is_deleted(g.row) { "Keep rows" } else { "Delete rows" }, note: "⌫", icon: "trash", msg: .DeleteRows, danger: !g.is_deleted(g.row) })
+            }
+        }
+        .Object(i) => {
+            let .Some(c) = s.cur else { return out }
+            if i >= s.conns[c].catalog.objects.len() { return out }
+            let name = s.conns[c].catalog.objects[i].name.clone()
+            let e = s.conns[c].profile.engine
+            let full = table_ref(s.conns[c].catalog.schema, name, e)
+            out.push(Entry { label: "Open", icon: "tablecells", msg: .OpenObject(i) })
+            out.push(Entry { label: "Query this", icon: "terminal", msg: .OpenText("SELECT *\nFROM $full\nLIMIT 100;") })
+            out.push(Entry { label: "Copy name", icon: "doc.on.doc", msg: .CopyText(name.clone()) })
+            if !s.conns[c].profile.read_only {
+                // These only write the statement. Nothing runs until the person runs it.
+                out.push(Entry { label: "Write DROP statement", icon: "trash", danger: true, split: true, msg: .OpenText("DROP ${if s.conns[c].catalog.objects[i].kind is .View { "VIEW" } else { "TABLE" }} $full;") })
+            }
+        }
+        .Conn => {
+            let .Some(c) = s.cur else { return out }
+            out.push(Entry { label: "New query", note: "⌘T", icon: "terminal", msg: .NewQuery })
+            out.push(Entry { label: "Refresh", note: "⌘R", icon: "arrow.clockwise", msg: .Refresh })
+            out.push(Entry { label: "Edit connection…", icon: "pencil", msg: .EditProfile(s.conns[c].profile.id.clone()) })
+            out.push(Entry { label: "Disconnect", icon: "eject", msg: .CloseConn, danger: true, split: true })
+        }
+    }
+    out
+}
+
+/// Everything the command palette can reach, ranked for `text`.
+pub fn State.palette_entries(s: State, text: str) -> Vec<Entry> {
+    let all: Vec<Entry> = []
+    if s.cur is .Some(c) {
+        for i in 0..s.conns[c].catalog.objects.len() {
+            let view = s.conns[c].catalog.objects[i].kind is .View
+            all.push(Entry { label: s.conns[c].catalog.objects[i].name.clone(), note: if view { "View" } else { "Table" }, icon: if view { "eye" } else { "tablecells" }, msg: .OpenObject(i) })
+        }
+        all.push(Entry { label: "New query", note: "⌘T", icon: "terminal", msg: .NewQuery })
+        all.push(Entry { label: "Refresh", note: "⌘R", icon: "arrow.clockwise", msg: .Refresh })
+        all.push(Entry { label: "Toggle row details", note: "⌘I", icon: "sidebar.right", msg: .FlipInspector })
+        for n in s.conns[c].catalog.schemas { if n != s.conns[c].catalog.schema { all.push(Entry { label: n.clone(), note: "Switch database", icon: "cylinder", msg: .PickSchema(n.clone()) }) } }
+        all.push(Entry { label: "Disconnect", note: s.conns[c].profile.name.clone(), icon: "eject", msg: .CloseConn })
+    }
+    for i in 0..s.saved.queries.len() { all.push(Entry { label: s.saved.queries[i].name.clone(), note: "Saved query", icon: "bookmark", msg: .OpenSaved(i) }) }
+    for p in s.saved.profiles { all.push(Entry { label: p.name.clone(), note: "Connect", icon: "bolt.horizontal", msg: .OpenProfile(p.id.clone()) }) }
+    all.push(Entry { label: "New connection", note: "⌘N", icon: "plus", msg: .NewProfile })
+    all.push(Entry { label: "Open SQLite file", note: "⌘O", icon: "folder", msg: .OpenFile })
+    all.push(Entry { label: if s.saved.light { "Use dark theme" } else { "Use light theme" }, icon: "circle.lefthalf.filled", msg: .FlipTheme })
+    all.push(Entry { label: "Keyboard shortcuts", note: "⌘/", icon: "keyboard", msg: .Shortcuts })
+    if text.is_empty() { return all }
+    let hits: Vec<(u64, u64)> = []
+    for i in 0..all.len() { let k = fuzzy(all[i].label, text); if k > 0 { hits.push((k, i)) } }
+    hits.sort_by(|a, b| if a.0 != b.0 { b.0.cmp(a.0) } else { a.1.cmp(b.1) })
+    [all[h.1].clone() for h in hits]
+}

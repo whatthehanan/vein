@@ -1,0 +1,219 @@
+/// The whole app without its window: messages go through `update`, and the requests it makes are
+/// served by the real worker threads against real databases.
+namespace vein
+
+bundle FlowSys = { DbSys, std.sys.Host }
+
+priv fn perform_db(mut s: State, move fx: Vec<Fx>, boxes: Vec<std.sync.Channel<Req>>, pw: str) needs { SqliteSys } {
+    for f in fx {
+        match f {
+            .Send { slot, req } => { let _ = boxes[slot].try_send(req.clone()) }
+            .Connect { slot, gen, profile, create, .. } => {
+                // As the window loop does, for the connection a stop needs.
+                for i in 0..s.conns.len() { if s.conns[i].gen == gen { s.conns[i].password = pw.clone() } }
+                let _ = boxes[slot].try_send(.Connect { gen, profile: profile.clone(), password: pw.clone(), create })
+            }
+            .Interrupt { db } => SqliteSys.interrupt(db)
+            _ => {}
+        }
+    }
+}
+
+/// Applies a message without waiting for what it starts.
+priv fn tell(mut s: State, move m: Msg, boxes: Vec<std.sync.Channel<Req>>, pw: str) needs { SqliteSys } {
+    let fx: Vec<Fx> = []
+    s.now += 1000000
+    update(mut s, move m, mut fx)
+    perform_db(mut s, move fx, boxes, pw)
+}
+
+/// Takes answers until connection `c` is owed none.
+priv fn rest(mut s: State, c: u64, boxes: Vec<std.sync.Channel<Req>>, replies: std.sync.Channel<Reply>, pw: str) needs { SqliteSys } {
+    while c < s.conns.len() && s.conns[c].queued > 0 {
+        let r = replies.recv() catch { _ => return }
+        let fx: Vec<Fx> = []
+        on_reply(mut s, move r, mut fx)
+        perform_db(mut s, move fx, boxes, pw)
+    }
+}
+
+priv fn go(mut s: State, move m: Msg, boxes: Vec<std.sync.Channel<Req>>, replies: std.sync.Channel<Reply>, pw: str) needs { SqliteSys } {
+    tell(mut s, move m, boxes, pw)
+    rest(mut s, s.cur ?? 0, boxes, replies, pw)
+}
+
+enum Case { Edits, Stops(str), Refuses }
+
+/// Runs one case with every worker thread up, and returns what went wrong, or "".
+priv fn rig(case: Case, p: Profile, pw: str) -> str needs { DbSys, std.tasks.Tasks } {
+    let replies = std.sync.Channel.unbounded<Reply>()
+    let sink = replies.sink()
+    let boxes = Vec.new_linear<std.sync.Channel<Req>>()
+    for _ in 0..SLOTS + 1 { boxes.push_linear(std.sync.Channel.unbounded<Req>()) }
+    let said = scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for i in 0..SLOTS + 1 { tasks.push_linear(fork { slot_worker(i, boxes[i], sink) }) }
+        let result = match case { .Edits => edits(p, pw, replies, boxes), .Stops(slow) => stops(p, pw, slow, replies, boxes), .Refuses => refuses(p, pw, replies, boxes) }
+        for i in 0..SLOTS + 1 { std.sync.Channel.close(boxes[i]) }
+        Vec.drain_with(move tasks) { move t => std.tasks.Task.join_ok(move t) }
+        result
+    }
+    std.sync.Sink.release(move sink)
+    std.sync.Channel.release(move replies)
+    Vec.drain_with(move boxes) { move b => std.sync.Channel.release(move b) }
+    said
+}
+
+priv fn object_msg(s: State, c: u64, name: str) -> Msg {
+    for i in 0..s.conns[c].catalog.objects.len() { if s.conns[c].catalog.objects[i].name == name { return .OpenObject(i) } }
+    .Nop
+}
+
+priv fn cell_msg(row: u64, col_x: f32) -> Msg { .Grid(.Down { x: GUTTER_W + col_x, y: row.to_f32() * ROW_H + 4.0, clicks: 1, mods: ui.Mods {} }, 900.0, 600.0) }
+
+/// Editing a table, with a commit that works and one that must leave nothing behind.
+priv fn edits(p: Profile, pw: str, replies: std.sync.Channel<Reply>, boxes: Vec<std.sync.Channel<Req>>) -> str needs { SqliteSys } {
+    let s = State {}
+    s.saved.profiles = [p.clone()]
+    go(mut s, .OpenProfile(p.id.clone()), boxes, replies, pw)
+    if s.conns.len() != 1 || !(s.conns[0].phase is .Ready) { return "connect: ${if s.conns.len() > 0 { s.conns[0].error.clone() } else { "" }}" }
+    go(mut s, .OpenText("drop table if exists vein_flow; create table vein_flow (id int primary key, name varchar(20) unique); insert into vein_flow values (1,'one'),(2,'two'),(3,'three');"), boxes, replies, pw)
+    go(mut s, .Run(true), boxes, replies, pw)
+    if s.overlay is .Confirm(_) { go(mut s, .Yes, boxes, replies, pw) }
+    if s.conns[0].tabs[0].grids.len() != 3 { return "script: ${s.conns[0].tabs[0].grids.len()} results" }
+    go(mut s, .Refresh, boxes, replies, pw)
+    go(mut s, object_msg(s, 0, "vein_flow"), boxes, replies, pw)
+    let t = s.conns[0].active
+    if s.conns[0].tabs[t].grids[0].rows() != 3 { return "table did not open" }
+    if s.conns[0].tabs[t].total != .Some(3) { return "count" }
+    let x = s.conns[0].tabs[t].grids[0].widths[0] + 5.0
+    // One edit, one delete and one new row in a single commit.
+    go(mut s, cell_msg(0, x), boxes, replies, pw)
+    go(mut s, .PasteCell("it's 1"), boxes, replies, pw)
+    go(mut s, cell_msg(1, x), boxes, replies, pw)
+    go(mut s, .DeleteRows, boxes, replies, pw)
+    go(mut s, .AddRow, boxes, replies, pw)
+    go(mut s, .PasteCell("4"), boxes, replies, pw)
+    if !s.conns[0].tabs[t].dirty() { return "nothing staged" }
+    go(mut s, .Commit, boxes, replies, pw)
+    let g = s.conns[0].tabs[t].grids[0].clone()
+    if s.conns[0].tabs[t].dirty() { return "still dirty after commit: ${s.conns[0].tabs[t].error}" }
+    if g.rows() != 3 { return "rows after commit: ${g.rows()}" }
+    let names = ""
+    for r in 0..g.rows() { names.push("${g.value(r, 0) ?? "-"}=${g.value(r, 1) ?? "-"};") }
+    if names != "1=it's 1;3=three;4=-;" { return "after commit: $names" }
+    // The second statement breaks the unique rule, so the first must not stick either.
+    go(mut s, cell_msg(0, x), boxes, replies, pw)
+    go(mut s, .PasteCell("fine"), boxes, replies, pw)
+    go(mut s, cell_msg(2, x), boxes, replies, pw)
+    go(mut s, .PasteCell("three"), boxes, replies, pw)
+    go(mut s, .Commit, boxes, replies, pw)
+    if !s.conns[0].tabs[t].dirty() { return "a failed commit dropped the staged edits" }
+    go(mut s, .OpenText("select name from vein_flow where id = 1"), boxes, replies, pw)
+    go(mut s, .Run(false), boxes, replies, pw)
+    let q = s.conns[0].active
+    let kept = s.conns[0].tabs[q].grids[0].value(0, 0) ?? "-"
+    if kept != "it's 1" { return "a failed commit left a change behind: $kept" }
+    ""
+}
+
+/// A long query on one connection, with another connection used meanwhile, then stopped.
+priv fn stops(p: Profile, pw: str, slow: str, replies: std.sync.Channel<Reply>, boxes: Vec<std.sync.Channel<Req>>) -> str needs { SqliteSys } {
+    let s = State {}
+    s.saved.profiles = [p.clone(), Profile { id: "other", name: "Other", engine: .Sqlite, path: ":memory:" }]
+    go(mut s, .OpenProfile(p.id.clone()), boxes, replies, pw)
+    go(mut s, .OpenText(slow.clone()), boxes, replies, pw)
+    tell(mut s, .Run(false), boxes, pw)
+    if !s.conns[0].tabs[0].running { return "not running" }
+    tell(mut s, .OpenProfile("other"), boxes, pw)
+    rest(mut s, 1, boxes, replies, pw)
+    go(mut s, .OpenText("select 42"), boxes, replies, pw)
+    go(mut s, .Run(false), boxes, replies, pw)
+    if s.conns[1].tabs.len() == 0 || (s.conns[1].tabs[0].grids[0].value(0, 0) ?? "-") != "42" { return "the other connection was blocked" }
+    if !s.conns[0].tabs[0].running { return "the slow query ended by itself" }
+    tell(mut s, .PickConn(0), boxes, pw)
+    // A server learns about the stop over a second connection, so give the query time to start.
+    tell(mut s, .Stop, boxes, pw)
+    rest(mut s, 0, boxes, replies, pw)
+    if s.conns[0].tabs[0].running { return "still running after stop" }
+    go(mut s, .OpenText("select 7"), boxes, replies, pw)
+    go(mut s, .Run(false), boxes, replies, pw)
+    let a = s.conns[0].active
+    if (s.conns[0].tabs[a].grids[0].value(0, 0) ?? "-") != "7" { return "unusable after stop: ${s.conns[0].tabs[a].grids[0].set.error}" }
+    ""
+}
+
+/// Writing through a read-only connection.
+priv fn refuses(p: Profile, pw: str, replies: std.sync.Channel<Reply>, boxes: Vec<std.sync.Channel<Req>>) -> str needs { SqliteSys } {
+    let s = State {}
+    s.saved.profiles = [Profile { read_only: true, ..p.clone() }]
+    go(mut s, .OpenProfile(p.id.clone()), boxes, replies, pw)
+    if !(s.conns[0].phase is .Ready) { return "connect: ${s.conns[0].error}" }
+    go(mut s, .OpenText("create table vein_no (id int)"), boxes, replies, pw)
+    go(mut s, .Run(false), boxes, replies, pw)
+    if s.overlay is .Confirm(_) { go(mut s, .Yes, boxes, replies, pw) }
+    for x in s.conns[0].tabs[0].grids { if x.set.is_err() { return "" } }
+    if s.toasts.len() > 0 { return "" }
+    "a read-only connection wrote"
+}
+
+priv fn mysql_profile() -> Option<(Profile, str)> needs { std.sys.Env } {
+    if live_profile("VEIN_TEST_MYSQL", .Mysql) is .Some((p, pw)) { return .Some((Profile { id: "m", name: "M", ..p.clone() }, pw.clone())) }
+    .None
+}
+
+test "flow: sqlite edits commit together or not at all" {
+    provide { FlowSys, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let p = Profile { id: "s", name: "S", engine: .Sqlite, path: ":memory:" }
+        let said = rig(.Edits, p, "")
+        assert said == ""
+    }
+}
+
+test "flow: sqlite stop, with another connection working" {
+    provide { FlowSys, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let p = Profile { id: "s", name: "S", engine: .Sqlite, path: ":memory:" }
+        let said = rig(.Stops("with recursive c(x) as (select 1 union all select x + 1 from c) select max(x) from c"), p, "")
+        assert said == ""
+    }
+}
+
+test "flow: sqlite read-only" {
+    provide { FlowSys, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let p = Profile { id: "s", name: "S", engine: .Sqlite, path: ":memory:" }
+        let said = rig(.Refuses, p, "")
+        assert said == ""
+    }
+}
+
+test "flow: mysql edits commit together or not at all" {
+    provide { FlowSys, std.tasks.Tasks = std.tasks.PoolTasks } {
+        if mysql_profile() is .Some((p, pw)) {
+            let said = rig(.Edits, p, pw)
+            assert said == ""
+        }
+    }
+}
+
+test "flow: mysql stop, with another connection working" {
+    provide { FlowSys, std.tasks.Tasks = std.tasks.PoolTasks } {
+        if mysql_profile() is .Some((p, pw)) {
+            let said = rig(.Stops("select count(*) from information_schema.columns a, information_schema.columns b, information_schema.columns c"), p, pw)
+            assert said == ""
+        }
+    }
+}
+
+test "flow: mysql read-only" {
+    provide { FlowSys, std.tasks.Tasks = std.tasks.PoolTasks } {
+        if mysql_profile() is .Some((p, pw)) {
+            let said = rig(.Refuses, p, pw)
+            assert said == ""
+        }
+    }
+}
+
+test "one-line CREATE TABLE gets a line per column" {
+    let x = roomy("CREATE TABLE orders(id INTEGER PRIMARY KEY, total DECIMAL(10,2) NOT NULL, note TEXT DEFAULT 'a, b', customer INTEGER);\n\nCREATE INDEX i ON orders(id, total);")
+    assert x == "CREATE TABLE orders(\n  id INTEGER PRIMARY KEY,\n  total DECIMAL(10,2) NOT NULL,\n  note TEXT DEFAULT 'a, b',\n  customer INTEGER\n);\n\nCREATE INDEX i ON orders(id, total);"
+}

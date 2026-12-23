@@ -1,0 +1,119 @@
+/// Autocomplete for the SQL editor, and the fuzzy ranking the command palette shares with it.
+namespace vein
+
+@derive(Copy, Eq, Show)
+pub enum HintKind { Column, Table, Keyword }
+
+pub struct Hint { pub text: str, pub note: str = "", pub kind: HintKind = .Keyword, pub score: u64 = 0 }
+
+/// How well `query` matches `text`: 0 is no match, higher is better. Letters must appear in order.
+pub fn fuzzy(text: str, query: str) -> u64 {
+    if query.is_empty() { return 1 }
+    let t = std.text.ascii_lower_str(text)
+    let q = std.text.ascii_lower_str(query)
+    if t == q { return 1000 }
+    if t.starts_with(q) { return 900 - min_u64(t.len(), 200) }
+    if t.contains(q) { return 600 - min_u64(t.len(), 200) }
+    let i = 0u64
+    let score = 100u64
+    let last = 0u64
+    for k in 0..t.len() {
+        if i < q.len() && t.byte(k) == q.byte(i) {
+            // Consecutive letters and word starts count for more.
+            if i > 0 && k == last + 1 { score += 8 }
+            if k == 0 || !is_word_byte(t.byte(k - 1)) || t.byte(k - 1) == '_' { score += 12 }
+            last = k
+            i += 1
+        }
+    }
+    if i < q.len() { 0 } else { score }
+}
+
+pub fn min_u64(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+
+/// A table named in a statement, with the alias it goes by there.
+pub struct Mention { pub table: str, pub alias: str }
+
+pub fn mentions(sql: str, engine: Engine) -> Vec<Mention> {
+    let toks: Vec<Token> = []
+    for t in lex(sql, engine) { if !(t.kind is .Space | .Comment) { toks.push(t) } }
+    let out: Vec<Mention> = []
+    let i = 0u64
+    let in_from = false
+    while i < toks.len() {
+        let w = std.text.ascii_lower_str(slice_text(sql, toks[i].from, toks[i].to))
+        let starts = toks[i].kind is .Keyword && (w == "from" || w == "join" || w == "update" || w == "into")
+        if toks[i].kind is .Keyword { in_from = w == "from" || (in_from && w == "as") }
+        if starts || (w == "," && in_from) {
+            let k = i + 1
+            // The last name of a dotted path is the table.
+            let table = ""
+            while k < toks.len() && toks[k].kind is .Word | .Ident | .Func {
+                table = bare(slice_text(sql, toks[k].from, toks[k].to))
+                k += 1
+                if k < toks.len() && slice_text(sql, toks[k].from, toks[k].to) == "." { k += 1 } else { break }
+            }
+            if !table.is_empty() {
+                let alias = table.clone()
+                if k < toks.len() && std.text.ascii_lower_str(slice_text(sql, toks[k].from, toks[k].to)) == "as" { k += 1 }
+                if k < toks.len() && toks[k].kind is .Word | .Ident { alias = bare(slice_text(sql, toks[k].from, toks[k].to)); k += 1 }
+                out.push(Mention { table: move table, alias: move alias })
+                i = k
+                continue
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn bare(s: str) -> str {
+    if s.len() >= 2 && (s.starts_with("`") || s.starts_with("\"")) { slice_text(s, 1, s.len() - 1) } else { s.clone() }
+}
+
+const COMMON: str = "SELECT FROM WHERE AND OR NOT IN IS NULL AS ON JOIN LEFT INNER GROUP BY ORDER HAVING LIMIT OFFSET UNION ALL DISTINCT INSERT INTO VALUES UPDATE SET DELETE CREATE TABLE VIEW INDEX DROP ALTER BEGIN COMMIT ROLLBACK CASE WHEN THEN ELSE END LIKE BETWEEN EXISTS DESC ASC WITH EXPLAIN COUNT SUM AVG MIN MAX COALESCE CAST LOWER UPPER LENGTH ROUND CURRENT_TIMESTAMP"
+
+/// Up to `most` suggestions for the word before the caret, best first.
+pub fn suggest(e: Editor, cat: Catalog, engine: Engine, most: u64) -> Vec<Hint> {
+    let p = e.partial()
+    let sql = if statement_at(split(e.text, engine), e.caret) is .Some(sp) { slice_text(e.text, sp.from, sp.to) } else { "" }
+    let used = mentions(sql, engine)
+    let out: Vec<Hint> = []
+    let owner = std.text.ascii_lower_str(p.owner)
+    for t in cat.columns {
+        let name = std.text.ascii_lower_str(t.table)
+        let here = name == owner
+        for m in used {
+            if std.text.ascii_lower_str(m.table) == name && (owner.is_empty() || std.text.ascii_lower_str(m.alias) == owner) { here = true }
+        }
+        if !here { continue }
+        for c in t.columns { offer(mut out, c, t.table, .Column, p.word, 60) }
+    }
+    if owner.is_empty() {
+        if p.word.is_empty() { return [] }
+        for o in cat.objects { offer(mut out, o.name, if o.kind is .View { "view" } else { "table" }, .Table, p.word, if wants_table(e, p.word) { 400 } else { 30 }) }
+        for k in COMMON.split(" ") { offer(mut out, k, "", .Keyword, p.word, 0) }
+    }
+    out.sort_by(|a, b| if a.score != b.score { b.score.cmp(a.score) } else { a.text.cmp(b.text) })
+    if out.len() > most { out.truncate(most) }
+    // Nothing to add once the word is already complete.
+    if out.len() == 1 && std.text.ascii_lower_str(out[0].text) == std.text.ascii_lower_str(p.word) { return [] }
+    out
+}
+
+/// The word being typed is where a table's name goes, so tables beat even a keyword typed in full.
+priv fn wants_table(e: Editor, word: str) -> bool {
+    let start = if e.caret >= word.len() { e.caret - word.len() } else { 0 }
+    let before = std.text.ascii_lower_str(slice_text(e.text, 0, start).trim())
+    for k in ["from", "join", "into", "update", "table"] {
+        if before.ends_with(k) && (before.len() == k.len() || !is_word_byte(before.byte(before.len() - k.len() - 1))) { return true }
+    }
+    false
+}
+
+priv fn offer(mut out: Vec<Hint>, text: str, note: str, kind: HintKind, word: str, bonus: u64) {
+    let s = fuzzy(text, word)
+    if s == 0 || (kind is .Keyword && !std.text.ascii_lower_str(text).starts_with(std.text.ascii_lower_str(word))) { return }
+    for h in out { if h.text == text && h.kind == kind { return } }
+    out.push(Hint { text: text.clone(), note: note.clone(), kind, score: s + bonus })
+}

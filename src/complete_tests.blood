@@ -1,0 +1,33 @@
+namespace vein
+
+priv fn shop() -> Catalog {
+    Catalog {
+        objects: [Object { name: "users" }, Object { name: "orders" }]
+        columns: [TableColumns { table: "users", columns: ["id", "email"] }, TableColumns { table: "orders", columns: ["id", "user_id", "total"] }]
+    }
+}
+
+test "columns follow their table's alias" {
+    let e = Editor.of("select o. from users u join orders as o on 1")
+    e.move_to(9, false)
+    let got = suggest(e, shop(), .Sqlite, 10)
+    assert got.len() == 3 && got[0].text == "id" && got[0].note == "orders"
+    let other = Editor.of("select x from users; select tot")
+    assert suggest(other, shop(), .Sqlite, 10).len() == 0
+}
+
+test "tables win after FROM, keywords elsewhere, and prefixes above scattered letters" {
+    assert suggest(Editor.of("select * from or"), shop(), .Mysql, 10)[0].text == "orders"
+    // Anywhere else a keyword typed in full wins, so Return never turns OR into a table.
+    assert suggest(Editor.of("select * from users where id = 1 or"), shop(), .Mysql, 10)[0].text == "OR"
+    assert fuzzy("user_orders", "uo") > 0 && fuzzy("users", "use") > fuzzy("reuse", "use")
+    assert fuzzy("abc", "ca") == 0
+}
+
+test "mentions cover commas, schemas and quoting" {
+    let m = mentions("select 1 from `a` x, db.b where c in (select 2 from d)", .Mysql)
+    assert m.len() == 3
+    assert m[0].table == "a" && m[0].alias == "x"
+    assert m[1].table == "b" && m[1].alias == "b"
+    assert m[2].table == "d"
+}

@@ -1,0 +1,321 @@
+/// One open database, whichever engine it is, and the catalog queries for each.
+namespace vein
+
+pub bundle DbSys = { SqliteSys, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live }
+
+/// Exactly one of `db`, `my` and `pg` is in use, by engine. The vectors hold zero or one connection.
+pub linear struct Session {
+    pub engine: Engine
+    priv db: u64
+    priv my: Vec<MyConn>
+    priv pg: Vec<pg.Conn>
+}
+
+/// What another thread needs to stop a running query.
+@derive(Copy)
+pub struct CancelKey { pub engine: Engine, pub id: u64 }
+
+priv fn pg_err(e: pg.Error) -> DbError {
+    DbError { message: match e {
+        .Server(s) => {
+            let m = s.message.clone()
+            if !s.detail.is_empty() { m.push("\n${s.detail}") }
+            if !s.hint.is_empty() { m.push("\nHint: ${s.hint}") }
+            m
+        }
+        .Io(m) => "Network error: $m"
+        .Auth(m) => "Authentication failed: $m"
+        .Tls(m) => "TLS error: $m"
+        .Closed => "The server closed the connection."
+        other => std.text.show(other)
+    } }
+}
+
+pub fn session_open(p: Profile, password: str, create: bool) -> Session needs { DbSys } fails { DbError } {
+    let s = Session { engine: p.engine, db: 0, my: Vec.new_linear<MyConn>(), pg: Vec.new_linear<pg.Conn>() }
+    let bad: Option<DbError> = try {
+        match p.engine {
+            .Sqlite => s.db = sqlite_open(p.path, p.read_only, create)?
+            .Mysql => {
+                if p.tls { fail DbError { message: "TLS isn't available for MySQL yet. Turn it off, or connect through an SSH tunnel." } }
+                s.my.push_linear(my_connect(p, password)?)
+                // Vein escapes backslashes and quotes names with backticks, so pin the modes that change either.
+                must(mut s, "SET SESSION sql_mode = REPLACE(REPLACE(@@sql_mode, 'NO_BACKSLASH_ESCAPES', ''), 'ANSI_QUOTES', '')")?
+                if p.read_only { must(mut s, "SET SESSION TRANSACTION READ ONLY")? }
+            }
+            .Postgres => {
+                let cfg = pg.Config {
+                    host: p.host.clone(), port: p.port_or_default().to_u16(), user: p.user.clone(), password: password.clone()
+                    database: if p.database.is_empty() { p.user.clone() } else { p.database.clone() }
+                    sslmode: if p.tls { pg.SslMode.Require } else { pg.SslMode.Disable }
+                    application_name: "Vein", connect_timeout_ms: 8000
+                }
+                let c = pg.connect(cfg) catch { e => fail pg_err(e) }
+                s.pg.push_linear(move c)
+                must(mut s, "SET standard_conforming_strings = on")?
+                if p.read_only { must(mut s, "SET default_transaction_read_only = on")? }
+            }
+        }
+        .None
+    } catch { e => .Some(e) }
+    if bad is .Some(e) {
+        let message = e.message.clone()
+        session_close(move s)
+        fail DbError { message: move message }
+    }
+    s
+}
+
+pub fn session_close(move s: Session) needs { DbSys } {
+    let Session { engine, db, my, pg: conns } = move s
+    if engine is .Sqlite && db != 0 { sqlite_close(db) }
+    Vec.drain_with(move my) { move c => my_close(move c) }
+    Vec.drain_with(move conns) { move c => pg.Conn.close(move c) }
+}
+
+pub fn Session.dead(s: Session) -> bool {
+    match s.engine {
+        .Sqlite => false
+        .Mysql => s.my.len_linear() == 0 || s.my[0].dead
+        .Postgres => s.pg.len_linear() == 0 || s.pg[0].is_closed()
+    }
+}
+
+pub fn Session.cancel_key(s: Session) -> CancelKey {
+    let id = match s.engine { .Sqlite => s.db, .Mysql => s.my[0].thread_id, .Postgres => s.pg[0].backend_pid().to_u64() }
+    CancelKey { engine: s.engine, id }
+}
+
+priv fn pg_type(oid: u32) -> (str, Kind) {
+    match oid {
+        16 => ("bool", .Bool), 17 => ("bytea", .Blob), 20 => ("int8", .Number), 21 => ("int2", .Number), 23 => ("int4", .Number)
+        25 => ("text", .Text), 26 => ("oid", .Number), 114 => ("json", .Json), 3802 => ("jsonb", .Json)
+        700 => ("float4", .Number), 701 => ("float8", .Number), 1700 => ("numeric", .Number)
+        1082 => ("date", .Time), 1083 => ("time", .Time), 1114 => ("timestamp", .Time), 1184 => ("timestamptz", .Time)
+        1042 => ("char", .Text), 1043 => ("varchar", .Text), 2950 => ("uuid", .Text), 1186 => ("interval", .Text)
+        _ => ("", .Text)
+    }
+}
+
+priv fn pg_run(mut c: pg.Conn, sql: str, limit: u64) -> ResultSet needs { DbSys } {
+    let t0 = std.sys.Clock.now()
+    let out = ResultSet { sql: sql.clone() }
+    let bad: Option<DbError> = try {
+        let results = c.simple_query(sql)?
+        for r in results {
+            out.affected += r.rows_affected
+            if r.fields.len() == 0 { continue }
+            out.cols.clear()
+            out.rows.clear()
+            for f in r.fields {
+                let (ty, kind) = pg_type(f.type_oid)
+                out.cols.push(Column { name: f.name.clone(), ty, kind })
+            }
+            out.truncated = r.rows.len() > limit
+            for i in 0..std.num.min(r.rows.len(), limit) {
+                let row: Vec<Option<str>> = Vec.with_capacity(out.cols.len())
+                for j in 0..r.rows[i].len() {
+                    row.push(match r.rows[i][j] {
+                        .None => .None
+                        .Some(b) => {
+                            let s = std.text.from_utf8_lossy(b)
+                            .Some(if out.cols[j].kind is .Bool { if s == "t" { "true" } else { "false" } } else { s })
+                        }
+                    })
+                }
+                out.rows.push(move row)
+            }
+        }
+        .None
+    } catch { e => .Some(pg_err(e)) }
+    if bad is .Some(e) { out.error = e.message.clone() }
+    out.elapsed_us = (std.sys.Clock.now() - t0) / 1000
+    out
+}
+
+pub fn Session.run(mut s: Session, sql: str, limit: u64) -> ResultSet needs { DbSys } {
+    match s.engine {
+        .Sqlite => sqlite_run(s.db, sql, limit)
+        .Mysql => s.my[0].run(sql, limit)
+        .Postgres => pg_run(mut s.pg[0], sql, limit)
+    }
+}
+
+priv fn must(mut s: Session, sql: str) -> ResultSet needs { DbSys } fails { DbError } {
+    let r = s.run(sql, 200000)
+    if r.is_err() { fail DbError { message: r.error.clone() } }
+    r
+}
+
+priv fn first_cell(mut s: Session, sql: str) -> str needs { DbSys } {
+    s.run(sql, 1).cell(0, 0)
+}
+
+pub fn use_schema(mut s: Session, schema: str) needs { DbSys } fails { DbError } {
+    if schema.is_empty() { return }
+    match s.engine {
+        .Sqlite => {}
+        .Mysql => { let _ = must(mut s, "USE ${quote_ident(schema, .Mysql)}")? }
+        .Postgres => { let _ = must(mut s, "SET search_path TO ${quote_ident(schema, .Postgres)}")? }
+    }
+}
+
+/// Tables, views, schemas and column names, for the sidebar and autocomplete.
+/// The databases that aren't the server's own bookkeeping.
+pub fn Catalog.own_schemas(c: Catalog) -> Vec<str> {
+    [x.clone() for x in c.schemas if x != "information_schema" && x != "mysql" && x != "performance_schema" && x != "sys"]
+}
+
+pub fn load_catalog(mut s: Session, schema: str) -> Catalog needs { DbSys } fails { DbError } {
+    use_schema(mut s, schema)?
+    let e = s.engine
+    let cat = Catalog { schema: schema.clone() }
+    match e {
+        .Sqlite => cat.version = "SQLite ${first_cell(mut s, "select sqlite_version()")}"
+        .Mysql => {
+            let v = first_cell(mut s, "select version()")
+            cat.version = if v.contains("MariaDB") { v.clone() } else { "MySQL $v" }
+            cat.schema = first_cell(mut s, "select database()")
+        }
+        .Postgres => {
+            cat.version = "PostgreSQL ${first_cell(mut s, "show server_version")}"
+            cat.schema = first_cell(mut s, "select current_schema()")
+        }
+    }
+    let schemas = match e {
+        .Sqlite => ""
+        .Mysql => "select schema_name from information_schema.schemata order by schema_name in ('information_schema','mysql','performance_schema','sys'), schema_name"
+        .Postgres => "select nspname from pg_namespace where nspname not like 'pg\\_%' order by nspname = 'information_schema', nspname"
+    }
+    if !schemas.is_empty() {
+        let r = must(mut s, schemas)?
+        for i in 0..r.rows.len() { cat.schemas.push(r.cell(i, 0)) }
+        if e is .Mysql && cat.schema.is_empty() {
+            // Nothing to choose when the server has just one database of its own.
+            let own = cat.own_schemas()
+            if own.len() == 1 { return load_catalog(mut s, own[0])? }
+            return cat
+        }
+    }
+    let here = quote_text(cat.schema, e)
+    let objects = match e {
+        .Sqlite => "select name, type from sqlite_master where type in ('table','view') and name not like 'sqlite\\_%' escape '\\' order by lower(name)"
+        .Mysql => "select table_name, if(table_type = 'VIEW' or table_type = 'SYSTEM VIEW', 'view', 'table') from information_schema.tables where table_schema = $here order by table_name"
+        .Postgres => "select c.relname, case when c.relkind in ('v','m') then 'view' else 'table' end from pg_class c join pg_namespace n on n.oid = c.relnamespace where n.nspname = $here and c.relkind in ('r','p','v','m','f') and not c.relispartition order by c.relname"
+    }
+    let r = must(mut s, objects)?
+    for i in 0..r.rows.len() {
+        cat.objects.push(Object { name: r.cell(i, 0), kind: if r.cell(i, 1) == "view" { ObjectKind.View } else { ObjectKind.Table } })
+    }
+    let columns = match e {
+        .Sqlite => "select m.name, p.name from sqlite_master m join pragma_table_info(m.name) p where m.type in ('table','view') order by lower(m.name), p.cid"
+        .Mysql => "select table_name, column_name from information_schema.columns where table_schema = $here order by table_name, ordinal_position"
+        .Postgres => "select table_name, column_name from information_schema.columns where table_schema = $here order by table_name, ordinal_position"
+    }
+    // Only autocomplete needs these, so a broken view must not stop the sidebar from loading.
+    let c = s.run(columns, 50000)
+    for i in 0..c.rows.len() {
+        let t = c.cell(i, 0)
+        let n = cat.columns.len()
+        if n == 0 || cat.columns[n - 1].table != t { cat.columns.push(TableColumns { table: move t }) }
+        let last = cat.columns.len() - 1
+        cat.columns[last].columns.push(c.cell(i, 1))
+    }
+    cat
+}
+
+pub fn describe(mut s: Session, schema: str, table: str) -> TableInfo needs { DbSys } fails { DbError } {
+    let e = s.engine
+    let t = quote_text(table, e)
+    let sc = quote_text(schema, e)
+    let info = TableInfo { schema: schema.clone(), name: table.clone() }
+    let cols = match e {
+        .Sqlite => "select name, type, case when \"notnull\" or (pk = 1 and lower(type) = 'integer' and (select max(pk) from pragma_table_info($t)) = 1) then 'NO' else 'YES' end, dflt_value, pk, case when hidden in (2,3) then 'generated' else '' end from pragma_table_xinfo($t) where hidden <> 1"
+        .Mysql => "select column_name, column_type, is_nullable, column_default, column_key = 'PRI', extra from information_schema.columns where table_schema = $sc and table_name = $t order by ordinal_position"
+        .Postgres => "select a.attname, format_type(a.atttypid, a.atttypmod), case when a.attnotnull then 'NO' else 'YES' end, pg_get_expr(d.adbin, d.adrelid), case when i.indrelid is null then 0 else 1 end, case when a.attgenerated <> '' then 'generated' when a.attidentity <> '' then 'identity' else '' end from pg_attribute a join pg_class c on c.oid = a.attrelid join pg_namespace n on n.oid = c.relnamespace left join pg_attrdef d on d.adrelid = a.attrelid and d.adnum = a.attnum left join pg_index i on i.indrelid = c.oid and i.indisprimary and a.attnum = any(i.indkey) where n.nspname = $sc and c.relname = $t and a.attnum > 0 and not a.attisdropped order by a.attnum"
+    }
+    let r = must(mut s, cols)?
+    for i in 0..r.rows.len() {
+        info.columns.push(ColumnInfo {
+            name: r.cell(i, 0), ty: r.cell(i, 1), nullable: r.cell(i, 2) == "YES", default: r.rows[i][3].clone()
+            pk: r.cell(i, 4) != "0", extra: std.text.ascii_lower_str(r.cell(i, 5))
+        })
+    }
+    let fks = match e {
+        .Sqlite => "select \"from\", \"table\", coalesce(\"to\", '') from pragma_foreign_key_list($t)"
+        .Mysql => "select column_name, referenced_table_name, referenced_column_name from information_schema.key_column_usage where table_schema = $sc and table_name = $t and referenced_table_schema = $sc"
+        .Postgres => "select a.attname, rc.relname, ra.attname from pg_constraint k join pg_class c on c.oid = k.conrelid join pg_namespace n on n.oid = c.relnamespace join pg_class rc on rc.oid = k.confrelid cross join lateral unnest(k.conkey, k.confkey) as u(a, b) join pg_attribute a on a.attrelid = k.conrelid and a.attnum = u.a join pg_attribute ra on ra.attrelid = k.confrelid and ra.attnum = u.b where k.contype = 'f' and n.nspname = $sc and c.relname = $t and rc.relnamespace = c.relnamespace"
+    }
+    let f = s.run(fks, 1000)
+    for i in 0..f.rows.len() {
+        for c in mut info.columns {
+            if c.name == f.cell(i, 0) { c.fk_table = f.cell(i, 1); c.fk_column = f.cell(i, 2) }
+        }
+    }
+    let idx = match e {
+        .Sqlite => "select l.name, l.\"unique\", (select group_concat(coalesce(name, '(expr)'), ', ') from pragma_index_info(l.name)) from pragma_index_list($t) l"
+        .Mysql => "select index_name, max(non_unique) = 0, group_concat(coalesce(column_name, '(expr)') order by seq_in_index separator ', ') from information_schema.statistics where table_schema = $sc and table_name = $t group by index_name"
+        .Postgres => "select ic.relname, i.indisunique::int, (select string_agg(pg_get_indexdef(i.indexrelid, k::int, true), ', ' order by k) from generate_series(1, i.indnkeyatts) k) from pg_index i join pg_class c on c.oid = i.indrelid join pg_class ic on ic.oid = i.indexrelid join pg_namespace n on n.oid = c.relnamespace where n.nspname = $sc and c.relname = $t order by ic.relname"
+    }
+    let x = s.run(idx, 1000)
+    for i in 0..x.rows.len() {
+        info.indexes.push(IndexInfo { name: x.cell(i, 0), unique: x.cell(i, 1) == "1", columns: x.cell(i, 2) })
+    }
+    info.ddl = match e {
+        .Sqlite => roomy(first_cell(mut s, "select group_concat(sql, ';' || char(10) || char(10)) || ';' from (select sql from sqlite_master where tbl_name = $t and sql is not null order by type = 'index', type = 'trigger')"))
+        .Mysql => "${s.run("show create table ${table_ref(schema, table, e)}", 1).cell(0, 1)};"
+        .Postgres => pg_ddl(info)
+    }
+    info
+}
+
+/// SQLite keeps the CREATE text as it was typed. When that was one long line, this gives each column
+/// its own.
+pub fn roomy(sql: str) -> str {
+    let end = sql.find(";") ?? sql.len()
+    let head = slice_text(sql, 0, end)
+    if head.contains("\n") || head.len() < 90 || !std.text.ascii_lower_str(head).starts_with("create table") { return sql.clone() }
+    let out = ""
+    let depth = 0u64
+    let fresh = false
+    for t in lex(sql, .Sqlite) {
+        let w = slice_text(sql, t.from, t.to)
+        if t.from >= end { out.push(w); continue }
+        if fresh && t.kind is .Space { continue }
+        fresh = false
+        if w == "(" { depth += 1; out.push(w); if depth == 1 { out.push("\n  "); fresh = true } }
+        else if w == ")" { if depth == 1 { out.push("\n") }; if depth > 0 { depth -= 1 }; out.push(w) }
+        else if w == "," && depth == 1 { out.push(",\n  "); fresh = true }
+        else { out.push(w) }
+    }
+    out
+}
+
+/// PostgreSQL has no SHOW CREATE TABLE, so this rebuilds the essentials.
+priv fn pg_ddl(t: TableInfo) -> str {
+    let out = "CREATE TABLE ${table_ref(t.schema, t.name, .Postgres)} ("
+    let keys: Vec<str> = []
+    let first = true
+    for c in t.columns {
+        out.push(if first { "\n  " } else { ",\n  " })
+        first = false
+        out.push("${quote_ident(c.name, .Postgres)} ${c.ty}")
+        if !c.nullable { out.push(" NOT NULL") }
+        if c.default is .Some(d) { out.push(if c.extra == "generated" { " GENERATED ALWAYS AS ($d) STORED" } else { " DEFAULT $d" }) }
+        if !c.fk_table.is_empty() { out.push(" REFERENCES ${quote_ident(c.fk_table, .Postgres)}(${quote_ident(c.fk_column, .Postgres)})") }
+        if c.pk { keys.push(quote_ident(c.name, .Postgres)) }
+    }
+    if keys.len() > 0 { out.push(",\n  PRIMARY KEY (${std.text.join(keys, ", ")})") }
+    out.push("\n);")
+    out
+}
+
+/// Stops the query running on another connection. SQLite is interrupted directly by the caller.
+pub fn cancel_remote(p: Profile, password: str, key: CancelKey) needs { DbSys } fails { DbError } {
+    let plain = Profile { read_only: false, ..p.clone() }
+    let s = session_open(plain, password, false)?
+    let r = s.run(if key.engine is .Mysql { "KILL QUERY ${key.id}" } else { "select pg_cancel_backend(${key.id})" }, 1)
+    let err = r.error.clone()
+    session_close(move s)
+    if !err.is_empty() { fail DbError { message: move err } }
+}

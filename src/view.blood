@@ -1,0 +1,460 @@
+/// The window: connections on the left, then the open database's sidebar, then its tabs.
+namespace vein
+
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let p = pal(s.saved.light)
+    let w = v.width()
+    let h = v.height()
+    let bg = v.style(ui.Style { bg: .Some(p.panel), color: .Some(p.text) })
+    v.stack("root", ui.Box { h: .Fill, style: bg }) { mut v =>
+        v.row("app", ui.Box { h: .Fill }) { mut v =>
+            rail(s, p, mut v)
+            if s.cur is .Some(c) {
+                if c < s.conns.len() {
+                    sidebar(s, c, h, p, mut v)
+                    let left = w - RAIL_W - s.sidebar_w - 1.0
+                    let side = if s.inspector && s.conns[c].tabs.len() > 0 { INSPECT_W + 1.0 } else { 0.0 }
+                    v.col("main", ui.Box { w: .Fixed(left), h: .Fill }) { mut v =>
+                        tab_strip(s, c, left, p, mut v)
+                        hline(mut v, "tl", p)
+                        let body_h = h - TOP_H - 1.0
+                        v.row("body", ui.Box { h: .Fixed(body_h) }) { mut v =>
+                            v.col("tab", ui.Box { w: .Fixed(left - side), h: .Fixed(body_h) }) { mut v => content(s, c, left - side, body_h, p, mut v) }
+                            if side > 0.0 { vline(mut v, "il", p); inspector(s, c, body_h, p, mut v) }
+                        }
+                    }
+                }
+            } else { home(s, h, p, mut v) }
+        }
+        shortcuts(s, mut v)
+        overlays(s, w, h, p, mut v)
+    }
+}
+
+/// Every window-wide shortcut. Text fields and the grid see their own keys first.
+priv fn shortcuts(s: State, mut v: ui.View<Msg>) {
+    let cmd = ui.Mods { cmd: true }
+    let both = ui.Mods { cmd: true, shift: true }
+    v.key(.Char { ch: 'k' }, cmd, .Palette)
+    v.key(.Char { ch: 'p' }, cmd, .Palette)
+    v.key(.Char { ch: '/' }, cmd, .Shortcuts)
+    if !(s.overlay is .None) { v.key(.Escape, ui.Mods {}, .Dismiss); return }
+    v.key(.Char { ch: 'n' }, cmd, .NewProfile)
+    v.key(.Char { ch: 'o' }, cmd, .OpenFile)
+    if s.cur is .None { return }
+    v.key(.Char { ch: 't' }, cmd, .NewQuery)
+    v.key(.Char { ch: 'w' }, cmd, .CloseTab(0xffff))
+    v.key(.Char { ch: 'r' }, cmd, .Refresh)
+    v.key(.Char { ch: 's' }, cmd, .Commit)
+    v.key(.Char { ch: 'i' }, cmd, .FlipInspector)
+    v.key(.Char { ch: 'f' }, cmd, .FlipFilters)
+    v.key(.Char { ch: '.' }, cmd, .Stop)
+    v.key(.Char { ch: '[' }, both, .StepTab(-1))
+    v.key(.Char { ch: ']' }, both, .StepTab(1))
+    v.key(.Char { ch: '{' }, both, .StepTab(-1))
+    v.key(.Char { ch: '}' }, both, .StepTab(1))
+    v.key(.Tab, ui.Mods { ctrl: true }, .StepTab(1))
+    v.key(.Tab, ui.Mods { ctrl: true, shift: true }, .StepTab(-1))
+    v.key(.Enter, cmd, .Run(false))
+    v.key(.Enter, both, .Run(true))
+    for i in 0..9u64 { v.key(.Char { ch: 49u32 + i.to_u32() }, cmd, .PickTab(i)) }
+}
+
+/// Two letters standing for a name.
+pub fn initials(name: str) -> str {
+    let out = ""
+    let start = true
+    let i = 0u64
+    let n = 0u64
+    while i < name.len() && n < 2 {
+        let j = next_char(name, i)
+        let b = name.byte(i)
+        let sep = b == ' ' || b == '-' || b == '_' || b == '.'
+        if !sep && start { out.push(slice_text(name, i, j)); n += 1 }
+        start = sep
+        i = j
+    }
+    if n == 1 && name.len() > 1 {
+        let a = next_char(name, 0)
+        if a < name.len() { out.push(slice_text(name, a, next_char(name, a))) }
+    }
+    std.text.ascii_upper_str(out)
+}
+
+priv fn rail(s: State, p: Pal, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { bg: .Some(p.rail), pad: ui.Insets { left: 0.0, top: TOP_H + 4.0, right: 0.0, bottom: 10.0 } })
+    v.col("rail", ui.Box { w: .Fixed(RAIL_W), h: .Fill, align: .Center, gap: 8.0, style: st }) { mut v =>
+        rail_icon(mut v, "home", "square.grid.2x2", "Connections", s.cur is .None, p, .Home)
+        for i in 0..s.conns.len() {
+            let c = s.conns[i]
+            let on = s.cur == .Some(i)
+            let color = hue(c.profile.color)
+            v.stack("c${c.gen}", ui.Box { w: .Fixed(RAIL_W), h: .Fixed(38.0) }) { mut v =>
+                if on { at(mut v, "mark", 0.0, 9.0) { mut v => let m = v.style(ui.Style { bg: .Some(p.text), radii: .Some(ui.CornerRadii.new(0.0, 2.0, 2.0, 0.0)) }); v.rect("m", ui.Box { w: .Fixed(3.0), h: .Fixed(20.0), style: m }) } }
+                let tile = v.style(ui.Style { bg: .Some(if on { color } else { color.with_alpha(0.26) }), hover_bg: .Some(if on { color } else { color.with_alpha(0.42) }), radius: 9.0, corners: .Squircle })
+                v.row("w", ui.Box { h: .Fixed(38.0), justify: .Center }) { mut v =>
+                    v.row("tile", ui.Box { w: .Fixed(38.0), h: .Fixed(38.0), align: .Center, justify: .Center, style: tile }) { mut v =>
+                        v.on_click(.PickConn(i))
+                        v.describe(0u8, c.profile.name)
+                        txt(mut v, "t", initials(c.profile.name), 13.0, ui.FACE_SEMIBOLD, if on || p.dark { rgb(0xFFFFFFu32) } else { p.text })
+                    }
+                }
+                // A dot for a connection that is busy or down.
+                let busy = c.queued > 0
+                if c.phase is .Failed || (busy && !on) { at(mut v, "dot", 41.0, 1.0) { mut v => let d = v.style(ui.Style { bg: .Some(if c.phase is .Failed { p.red } else { p.amber }), radius: 4.0, border: .Some(p.rail), border_w: 1.5 }); v.rect("d", ui.Box { w: .Fixed(9.0), h: .Fixed(9.0), style: d }) } }
+            }
+        }
+        rail_icon(mut v, "add", "plus", "New connection", false, p, .NewProfile)
+        v.space()
+        rail_icon(mut v, "search", "magnifyingglass", "Search everything  ⌘K", false, p, .Palette)
+        rail_icon(mut v, "theme", if s.saved.light { "moon" } else { "sun.max" }, if s.saved.light { "Dark theme" } else { "Light theme" }, false, p, .FlipTheme)
+    }
+}
+
+priv fn rail_icon(mut v: ui.View<Msg>, key: str, icon: str, tip: str, on: bool, p: Pal, move msg: Msg) {
+    let st = v.style(ui.Style { radius: 9.0, bg: if on { .Some(p.press) } else { .None }, hover_bg: .Some(p.hover), pressed_bg: .Some(p.press) })
+    v.stack(key, ui.Box { w: .Fixed(36.0), h: .Fixed(34.0) }) { mut v =>
+        v.row("b", ui.Box { w: .Fixed(36.0), h: .Fixed(34.0), align: .Center, justify: .Center, style: st }) { mut v =>
+            v.on_click(move msg)
+            v.describe(0u8, tip)
+            sym(mut v, "i", icon, 15.0, if on { p.text } else { p.dim })
+        }
+        let me = v.scope_id().child("b")
+        if v.is_hovered(me) { tooltip_beside(mut v, tip, p) }
+    }
+}
+
+priv fn tooltip_beside(mut v: ui.View<Msg>, tip: str, p: Pal) {
+    let box = v.style(ui.Style { overlay: true, blocks_input: false, bg: .Some(if p.dark { rgb(0x3A3C45u32) } else { rgb(0x2A2C33u32) }), radius: 5.0, pad: ui.Insets.xy(8.0, 4.0), shadow_blur: 12.0, shadow_dy: 3.0, shadow_alpha: 0.28 })
+    v.row("tip", ui.Box { w: .Fixed(36.0), h: .Fixed(34.0), align: .Center, pad: ui.Insets { left: 46.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+        v.row("box", ui.Box { w: .Hug, style: box }) { mut v => txt(mut v, "t", tip, 11.5, ui.FACE_MEDIUM, rgb(0xF4F5F7u32)); v.decorative() }
+    }
+}
+
+// ---- sidebar
+
+priv fn sidebar(s: State, c: u64, h: f32, p: Pal, mut v: ui.View<Msg>) {
+    let conn = s.conns[c]
+    let st = v.style(ui.Style { bg: .Some(p.side) })
+    v.row("side", ui.Box { w: .Fixed(s.sidebar_w + 1.0), h: .Fill, style: st }) { mut v =>
+        v.col("in", ui.Box { w: .Fixed(s.sidebar_w - 3.0), h: .Fill }) { mut v =>
+            v.row("who", ui.Box { h: .Fixed(TOP_H), align: .Center, gap: 6.0, pad: ui.Insets { left: 30.0, top: 0.0, right: 6.0, bottom: 0.0 } }) { mut v =>
+                line(mut v, "n", conn.profile.name, 13.5, ui.FACE_SEMIBOLD, p.text)
+                menu_btn(mut v, "more", "ellipsis", "Connection menu", .Conn, p)
+            }
+            v.col("top", ui.Box { gap: 8.0, pad: ui.Insets { left: 12.0, top: 0.0, right: 9.0, bottom: 8.0 } }) { mut v =>
+                if conn.catalog.schemas.len() > 0 { schema_picker(conn, p, mut v) }
+                segments(mut v, "seg", ["Tables", "Saved", "History"], match s.side { .Tables => 0, .Queries => 1, .History => 2 }, true, p, |i| .PickSide(i))
+                if s.side is .Tables { input(mut v, "find", "Search tables", conn.search, "Search tables", false, p, |move x| .Search(move x)) }
+            }
+            let used = TOP_H + 28.0 + 8.0 + (if conn.catalog.schemas.len() > 0 { 36.0 } else { 0.0 }) + (if s.side is .Tables { 38.0 } else { 0.0 }) + 30.0
+            v.scroll("list", ui.Box { h: .Fixed(clamp(h - used, 0.0, 1.0e6)), pad: ui.Insets { left: 6.0, top: 0.0, right: 4.0, bottom: 10.0 } }) { mut v =>
+                match s.side { .Tables => object_list(s, c, p, mut v), .Queries => saved_list(s, p, mut v), .History => history_list(s, c, p, mut v) }
+            }
+            v.space()
+            v.row("ver", ui.Box { h: .Fixed(FOOT_H), align: .Center, gap: 6.0, pad: ui.Insets.xy(14.0, 0.0) }) { mut v =>
+                let dot = v.style(ui.Style { bg: .Some(match conn.phase { .Ready => p.green, .Failed => p.red, .Connecting => p.amber }), radius: 3.5 })
+                v.rect("d", ui.Box { w: .Fixed(7.0), h: .Fixed(7.0), style: dot })
+                line(mut v, "t", if conn.catalog.version.is_empty() { conn.profile.engine.label() } else { conn.catalog.version }, 11.0, ui.FACE_REGULAR, p.faint)
+                if conn.profile.read_only { chip(mut v, "ro", "read-only", p.amber) }
+            }
+        }
+        let grip = v.style(ui.Style { hover_bg: .Some(p.sel) })
+        v.row("grip", ui.Box { w: .Fixed(4.0), h: .Fill, justify: .End, style: grip }) { mut v =>
+            v.on_drag { e => if e.kind is .Move { .Some(.SideDrag(e.x)) } else { .None } }
+            vline(mut v, "l", p)
+        }
+    }
+}
+
+priv fn schema_picker(conn: Conn, p: Pal, mut v: ui.View<Msg>) {
+    let st = v.style(picker_style(p))
+    v.row("schema", ui.Box { h: .Fixed(28.0), align: .Center, gap: 7.0, style: st }) { mut v =>
+        sym_bold(mut v, "i", "cylinder", 12.0, 1u8, p.dim)
+        line(mut v, "t", if conn.catalog.schema.is_empty() { "Choose a database" } else { conn.catalog.schema }, 12.5, ui.FACE_MEDIUM, p.text)
+        sym(mut v, "c", "chevron.up.chevron.down", 9.0, p.faint)
+    }
+    v.on_input { move e => if e.kind is .Down { .. } { .Send(.OpenMenu(Menu { what: .Schemas, x: e.rect.x, y: e.rect.y + e.rect.h + 4.0 })) } else { .Pass } }
+}
+
+/// Shown after connecting to a server without naming a database.
+priv fn choose_database(conn: Conn, h: f32, p: Pal, mut v: ui.View<Msg>) {
+    let own = conn.catalog.own_schemas()
+    let fits = clamp((h - 160.0) / 34.0, 3.0, 14.0).to_u64()
+    v.col("choose", ui.Box { h: .Fixed(h), align: .Center, justify: .Center, gap: 2.0 }) { mut v =>
+        txt(mut v, "t", if own.len() == 0 { "No databases yet" } else { "Choose a database" }, 16.0, ui.FACE_SEMIBOLD, p.text)
+        txt(mut v, "s", "on ${conn.profile.name}", 12.5, ui.FACE_REGULAR, p.dim)
+        v.rect("g", ui.Box { h: .Fixed(12.0) })
+        let st = v.style(ui.Style { hover_bg: .Some(p.hover), pressed_bg: .Some(p.press), radius: 6.0, pad: ui.Insets.xy(12.0, 0.0) })
+        for i in 0..min_u64(own.len(), fits) {
+            v.row_ix(i, ui.Box { w: .Fixed(300.0), h: .Fixed(34.0), align: .Center, gap: 9.0, style: st }) { mut v =>
+                v.on_click(.PickSchema(own[i].clone()))
+                sym(mut v, "i", "cylinder", 12.5, p.accent)
+                line(mut v, "l", own[i], 13.0, ui.FACE_REGULAR, p.text)
+            }
+        }
+        if own.len() > fits { txt(mut v, "m", "${own.len() - fits} more in the menu at the top left", 12.0, ui.FACE_REGULAR, p.faint) }
+    }
+}
+
+priv fn note(mut v: ui.View<Msg>, key: str, text: str, p: Pal) {
+    let st = ink(mut v, 12.0, ui.FACE_REGULAR, p.faint)
+    v.row(key, ui.Box { pad: ui.Insets.xy(10.0, 8.0) }) { mut v => v.text_box("t", text, .Fill, .Hug, st) }
+}
+
+const LIST_MAX: u64 = 400
+
+priv fn object_list(s: State, c: u64, p: Pal, mut v: ui.View<Msg>) {
+    let conn = s.conns[c]
+    if !(conn.phase is .Ready) && conn.catalog.objects.len() == 0 { return }
+    let all = conn.listed()
+    if all.len() == 0 {
+        note(mut v, "none", if !conn.search.is_empty() { "Nothing is called “${conn.search}”." } else if conn.catalog.schema.is_empty() && !(conn.profile.engine is .Sqlite) { "Choose a database above to see its tables." } else { "No tables yet. Press ⌘T and create one." }, p)
+        return
+    }
+    let open = ""
+    if conn.tabs.len() > 0 { let t = conn.tabs[conn.active]; if t.kind is .Table && t.schema == conn.catalog.schema { open = t.table.clone() } }
+    let on = v.style(ui.Style { bg: .Some(p.sel), radius: 6.0, pad: ui.Insets.xy(8.0, 0.0) })
+    let off = v.style(ui.Style { hover_bg: .Some(p.hover), pressed_bg: .Some(p.press), radius: 6.0, pad: ui.Insets.xy(8.0, 0.0) })
+    let was_view = false
+    for k in 0..min_u64(all.len(), LIST_MAX) {
+        let i = all[k]
+        let o = conn.catalog.objects[i]
+        let view = o.kind is .View
+        if conn.search.is_empty() && ((k == 0 && !view) || (view && !was_view)) {
+            v.row_at("h", k, ui.Box { h: .Fixed(26.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v => txt(mut v, "t", if view { "Views" } else { "Tables" }, 11.0, ui.FACE_SEMIBOLD, p.faint) }
+        }
+        was_view = view
+        let here = o.name == open
+        v.row_ix(i, ui.Box { h: .Fixed(27.0), align: .Center, gap: 7.0, style: if here { on } else { off } }) { mut v =>
+            sym(mut v, "i", if view { "eye" } else { "tablecells" }, 11.5, if here { p.accent } else { p.faint })
+            line(mut v, "t", o.name, 13.0, ui.FACE_REGULAR, p.text)
+        }
+        // Control-click opens the same menu a right-click would.
+        v.on_input { move e => match e.kind { .Down { .. } => if e.mods.ctrl { .Send(.OpenMenu(Menu { what: .Object(i), x: e.x, y: e.y })) } else { .Send(.OpenObject(i)) }, _ => .Pass } }
+    }
+    if all.len() > LIST_MAX { note(mut v, "more", "${grouped(all.len() - LIST_MAX)} more. Search to find them.", p) }
+}
+
+priv fn saved_list(s: State, p: Pal, mut v: ui.View<Msg>) {
+    if s.saved.queries.len() == 0 { note(mut v, "none", "Press ⌘S in a query to keep it here.", p); return }
+    let st = v.style(ui.Style { hover_bg: .Some(p.hover), pressed_bg: .Some(p.press), radius: 6.0, pad: ui.Insets { left: 8.0, top: 0.0, right: 2.0, bottom: 0.0 } })
+    for i in 0..s.saved.queries.len() {
+        let q = s.saved.queries[i]
+        v.row_ix(i, ui.Box { h: .Fixed(44.0), align: .Center, gap: 8.0, style: st }) { mut v =>
+            v.on_click(.OpenSaved(i))
+            sym(mut v, "i", "bookmark", 11.5, p.faint)
+            v.col("t", ui.Box { gap: 1.0 }) { mut v =>
+                line(mut v, "n", q.name, 12.5, ui.FACE_MEDIUM, p.text)
+                line(mut v, "s", preview(q.sql), 10.5, ui.FACE_MONO, p.faint)
+            }
+            icon_btn(mut v, "x", "xmark", "", false, true, p, .ForgetSaved(q.name.clone()))
+        }
+    }
+}
+
+priv fn history_list(s: State, c: u64, p: Pal, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { hover_bg: .Some(p.hover), pressed_bg: .Some(p.press), radius: 6.0, pad: ui.Insets.xy(8.0, 0.0) })
+    let n = 0u64
+    let i = s.saved.history.len()
+    while i > 0 && n < 120 {
+        i -= 1
+        let q = s.saved.history[i]
+        if q.profile != s.conns[c].profile.id { continue }
+        n += 1
+        v.row_ix(i, ui.Box { h: .Fixed(42.0), align: .Center, gap: 8.0, style: st }) { mut v =>
+            v.on_click(.OpenText(q.sql.clone()))
+            sym(mut v, "i", if q.ok { "checkmark.circle" } else { "xmark.circle" }, 11.0, if q.ok { p.green } else { p.red })
+            v.col("t", ui.Box { gap: 1.0 }) { mut v =>
+                line(mut v, "s", preview(q.sql), 11.5, ui.FACE_MONO, p.text)
+                line(mut v, "w", "${ago(s.epoch - q.at)} · ${q.ms} ms", 10.5, ui.FACE_REGULAR, p.faint)
+            }
+        }
+    }
+    if n == 0 { note(mut v, "none", "Queries you run on this connection show up here.", p); return }
+    v.row("clear", ui.Box { justify: .Center, pad: ui.Insets.xy(0.0, 8.0) }) { mut v => btn(mut v, "b", "Clear all history", .Quiet, p, .ClearHistory) }
+}
+
+pub fn ago(sec: i64) -> str {
+    if sec < 60 { "just now" } else if sec < 3600 { "${sec / 60} min ago" } else if sec < 86400 { "${sec / 3600} h ago" } else { "${sec / 86400} d ago" }
+}
+
+// ---- tabs
+
+priv fn tab_strip(s: State, c: u64, w: f32, p: Pal, mut v: ui.View<Msg>) {
+    let conn = s.conns[c]
+    let n = conn.tabs.len()
+    let st = fill(mut v, p.side)
+    v.row("tabs", ui.Box { h: .Fixed(TOP_H), align: .End, gap: 2.0, pad: ui.Insets.xy(8.0, 0.0), style: st }) { mut v =>
+        // Tabs shrink to fit, then the ones furthest from the active tab drop out.
+        let room = w - 96.0
+        let each = clamp(room / n.to_f32(), 104.0, 190.0)
+        let fit = (room / (each + 2.0)).to_u64()
+        let from = if n <= fit || conn.active < fit { 0 } else { conn.active + 1 - fit }
+        for i in from..min_u64(n, from + fit) {
+            let t = conn.tabs[i]
+            let on = i == conn.active
+            let tab = v.style(ui.Style { bg: if on { .Some(p.panel) } else { .None }, hover_bg: if on { .None } else { .Some(p.hover) }, radii: .Some(ui.CornerRadii.new(8.0, 8.0, 0.0, 0.0)), pad: ui.Insets { left: 11.0, top: 0.0, right: 3.0, bottom: 0.0 } })
+            v.row("t${t.id}", ui.Box { w: .Fixed(each), h: .Fixed(TOP_H - 10.0), align: .Center, gap: 7.0, style: tab }) { mut v =>
+                v.on_click(.PickTab(i))
+                sym_bold(mut v, "i", if t.kind is .Query { "terminal" } else if t.object is .View { "eye" } else { "tablecells" }, 11.5, if on { 1u8 } else { 0u8 }, if on { p.accent } else { p.faint })
+                line(mut v, "n", t.title, 12.5, if on { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }, if on { p.text } else { p.dim })
+                if t.dirty() { let d = v.style(ui.Style { bg: .Some(p.amber), radius: 3.5 }); v.rect("d", ui.Box { w: .Fixed(7.0), h: .Fixed(7.0), style: d }) }
+                let x = v.style(ui.Style { radius: 5.0, hover_bg: .Some(p.press) })
+                v.row("x", ui.Box { w: .Fixed(20.0), h: .Fixed(20.0), align: .Center, justify: .Center, style: x }) { mut v =>
+                    v.on_click(.CloseTab(i))
+                    v.describe(0u8, "Close ${t.title}")
+                    sym(mut v, "i", "xmark", 8.5, p.faint)
+                }
+            }
+        }
+        v.row("new", ui.Box { w: .Hug, h: .Fixed(TOP_H - 8.0), align: .Center }) { mut v => icon_btn(mut v, "b", "plus", "New query  ⌘T", false, false, p, .NewQuery) }
+        v.space()
+        v.row("end", ui.Box { w: .Hug, h: .Fixed(TOP_H), align: .Center }) { mut v => if n > 0 { icon_btn(mut v, "insp", "sidebar.right", "Row details  ⌘I", s.inspector, true, p, .FlipInspector) } }
+    }
+}
+
+priv fn content(s: State, c: u64, w: f32, h: f32, p: Pal, mut v: ui.View<Msg>) {
+    let conn = s.conns[c]
+    if conn.phase is .Failed {
+        v.col("failed", ui.Box { h: .Fixed(h), align: .Center, justify: .Center, gap: 10.0 }) { mut v =>
+            sym(mut v, "i", "bolt.horizontal.circle", 30.0, p.red)
+            txt(mut v, "t", "Couldn't connect to ${conn.profile.name}", 15.0, ui.FACE_SEMIBOLD, p.text)
+            v.col("m", ui.Box { w: .Fixed(clamp(w - 80.0, 100.0, 460.0)) }) { mut v =>
+                let st = v.style(ui.Style { font: ui.Font.aligned(12.5, ui.FACE_REGULAR, .Center), color: .Some(p.dim) })
+                v.text_box("t", conn.error, .Fill, .Hug, st)
+            }
+            v.row("b", ui.Box { w: .Hug, gap: 8.0 }) { mut v =>
+                btn(mut v, "again", "Try again", .Primary, p, .Reconnect)
+                btn(mut v, "edit", "Edit connection", .Plain, p, .EditProfile(conn.profile.id.clone()))
+                btn(mut v, "close", "Close", .Quiet, p, .CloseConn)
+            }
+        }
+        return
+    }
+    if conn.phase is .Connecting {
+        v.col("connecting", ui.Box { h: .Fixed(h), align: .Center, justify: .Center, gap: 12.0 }) { mut v =>
+            ui.kit.spinner(mut v, "spin", 20.0, p.dim)
+            txt(mut v, "t", "Connecting to ${conn.profile.target()}", 13.0, ui.FACE_REGULAR, p.dim)
+            btn(mut v, "stop", "Cancel", .Plain, p, .CloseConn)
+        }
+        return
+    }
+    if conn.tabs.len() == 0 && conn.catalog.schema.is_empty() && conn.catalog.schemas.len() > 0 { choose_database(conn, h, p, mut v); return }
+    if conn.tabs.len() == 0 {
+        v.col("empty", ui.Box { h: .Fixed(h), align: .Center, justify: .Center, gap: 6.0 }) { mut v =>
+            let n = conn.catalog.objects.len()
+            txt(mut v, "t", if n == 0 { "This database is empty" } else { "Pick a table to look inside" }, 16.0, ui.FACE_SEMIBOLD, p.text)
+            txt(mut v, "s", if n == 1 { "1 table in ${conn.profile.name}" } else { "$n tables and views in ${if conn.catalog.schema.is_empty() { conn.profile.name } else { conn.catalog.schema }}" }, 12.5, ui.FACE_REGULAR, p.dim)
+            v.rect("g", ui.Box { h: .Fixed(12.0) })
+            for r in [("New query", "⌘T", Msg.NewQuery), ("Find a table", "⌘K", Msg.Palette), ("Keyboard shortcuts", "⌘/", Msg.Shortcuts)] {
+                let st = v.style(ui.Style { hover_bg: .Some(p.hover), pressed_bg: .Some(p.press), radius: 6.0, pad: ui.Insets.xy(12.0, 0.0) })
+                v.row(r.0, ui.Box { w: .Fixed(250.0), h: .Fixed(32.0), align: .Center, style: st }) { mut v =>
+                    v.on_click(r.2.clone())
+                    line(mut v, "l", r.0, 13.0, ui.FACE_REGULAR, p.dim)
+                    txt(mut v, "k", r.1, 12.0, ui.FACE_REGULAR, p.faint)
+                }
+            }
+        }
+        return
+    }
+    tab_view(s, c, conn.active, w, h, p, mut v)
+}
+
+// ---- row details
+
+priv fn inspector(s: State, c: u64, h: f32, p: Pal, mut v: ui.View<Msg>) {
+    let tab = s.conns[c].tabs[s.conns[c].active]
+    let g = tab.grids[tab.at]
+    let st = fill(mut v, p.side)
+    let editable = tab.locked(s.conns[c].profile.read_only).is_empty()
+    v.col("details", ui.Box { w: .Fixed(INSPECT_W), h: .Fixed(h), style: st }) { mut v =>
+        v.row("h", ui.Box { h: .Fixed(BAR_H), align: .Center, pad: ui.Insets { left: 14.0, top: 0.0, right: 8.0, bottom: 0.0 } }) { mut v =>
+            line(mut v, "t", if g.active { "Row ${grouped(tab.page * PAGE + g.row + 1)}" } else { "Row details" }, 13.0, ui.FACE_SEMIBOLD, p.text)
+            if g.active { menu_btn(mut v, "more", "ellipsis", "Row menu", .Rows, p) }
+        }
+        hline(mut v, "l", p)
+        if !g.active || g.row >= g.rows() { blank(mut v, h - BAR_H - 1.0, "rectangle.righthalf.inset.filled", "No row selected", "Click a row to see all of it.", p) { mut _v => }; return }
+        v.scroll("f", ui.Box { h: .Fixed(h - BAR_H - 1.0), gap: 10.0, pad: ui.Insets { left: 12.0, top: 12.0, right: 12.0, bottom: 20.0 } }) { mut v =>
+            for i in 0..min_u64(g.set.cols.len(), 200) {
+                let col = g.set.cols[i]
+                let value = g.value(g.row, i)
+                let on = i == g.col
+                v.col_ix(i, ui.Box { gap: 4.0 }) { mut v =>
+                    v.row("k", ui.Box { h: .Fixed(16.0), align: .Center, gap: 6.0 }) { mut v =>
+                        line(mut v, "n", col.name, 11.5, ui.FACE_MEDIUM, if g.is_edited(g.row, i) { p.amber } else { p.dim })
+                        txt(mut v, "ty", std.text.ascii_lower_str(col.ty), 10.5, ui.FACE_REGULAR, p.faint)
+                    }
+                    let box = v.style(ui.Style { bg: .Some(p.well), border: .Some(if on { p.accent } else { p.line }), hover_border: if editable { .Some(p.accent.with_alpha(0.6)) } else { .None }, border_w: 1.0, radius: 6.0, pad: ui.Insets.xy(9.0, 6.0), clip_children: true })
+                    v.col("v", ui.Box { max_h: 220.0, style: box }) { mut v =>
+                        v.on_click(.PickField(i))
+                        let shown = match value { .None => "NULL", .Some(x) => if col.kind is .Json { pretty(x) } else { x.clone() } }
+                        let unset = value is .None
+                        let long = shown.len() > 1500
+                        let vt = ink(mut v, 12.5, if col.kind is .Json { ui.FACE_MONO } else { ui.FACE_REGULAR }, if unset { p.faint } else { p.text })
+                        v.text_box("t", if shown.is_empty() { " " } else if long { "${slice_text(shown, 0, at_col_any(shown, 1500))}…" } else { shown }, .Fill, .Hug, vt)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The closest character start at or before `at`.
+priv fn at_col_any(s: str, at: u64) -> u64 { if at >= s.len() { s.len() } else { prev_char(s, at + 1) } }
+
+pub fn pretty(x: str) -> str { if x.len() > 20000 { x.clone() } else { try { std.json.format_pretty(x)? } catch { _ => x.clone() } } }
+
+// ---- home
+
+priv fn home(s: State, h: f32, p: Pal, mut v: ui.View<Msg>) {
+    v.scroll("home", ui.Box { h: .Fixed(h) }) { mut v =>
+        v.col("c", ui.Box { align: .Center, pad: ui.Insets { left: 24.0, top: 84.0, right: 24.0, bottom: 40.0 } }) { mut v =>
+            v.col("in", ui.Box { max_w: 620.0, gap: 0.0 }) { mut v =>
+                v.row("head", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                    v.col("t", ui.Box { gap: 3.0 }) { mut v =>
+                        txt(mut v, "a", "Connections", 22.0, ui.FACE_SEMIBOLD, p.text)
+                        txt(mut v, "b", if s.saved.profiles.len() == 0 { "Connect to SQLite, MySQL or PostgreSQL." } else { "Open as many as you like. Each keeps its own tabs." }, 13.0, ui.FACE_REGULAR, p.dim)
+                    }
+                    btn_with(mut v, "file", "folder", "Open file", "⌘O", .Plain, p, .OpenFile)
+                    btn_with(mut v, "new", "plus", "New connection", "⌘N", .Primary, p, .NewProfile)
+                }
+                v.rect("g", ui.Box { h: .Fixed(24.0) })
+                if s.saved.profiles.len() == 0 { first_run(p, mut v); return }
+                let card = v.style(ui.Style { bg: .Some(p.raised.with_alpha(0.55)), radius: 10.0, border: .Some(p.line), border_w: 1.0, clip_children: true })
+                v.col("list", ui.Box { style: card }) { mut v =>
+                    for i in 0..s.saved.profiles.len() {
+                        let q = s.saved.profiles[i]
+                        if i > 0 { hline(mut v, "l$i", p) }
+                        let open = false
+                        for k in s.conns { if k.profile.id == q.id && k.phase is .Ready { open = true } }
+                        let row = v.style(ui.Style { hover_bg: .Some(p.hover), pressed_bg: .Some(p.press), pad: ui.Insets { left: 12.0, top: 0.0, right: 10.0, bottom: 0.0 } })
+                        v.row_ix(i, ui.Box { h: .Fixed(58.0), align: .Center, gap: 12.0, style: row }) { mut v =>
+                            v.on_click(.OpenProfile(q.id.clone()))
+                            let tile = v.style(ui.Style { bg: .Some(hue(q.color)), radius: 8.0, corners: .Squircle })
+                            v.row("tile", ui.Box { w: .Fixed(34.0), h: .Fixed(34.0), align: .Center, justify: .Center, style: tile }) { mut v => txt(mut v, "t", initials(q.name), 12.5, ui.FACE_SEMIBOLD, rgb(0xFFFFFFu32)) }
+                            v.col("t", ui.Box { gap: 2.0 }) { mut v =>
+                                line(mut v, "n", q.name, 13.5, ui.FACE_MEDIUM, p.text)
+                                line(mut v, "s", q.target(), 11.5, ui.FACE_REGULAR, p.dim)
+                            }
+                            if open { chip(mut v, "o", "open", p.green) }
+                            if q.read_only { chip(mut v, "r", "read-only", p.amber) }
+                            txt(mut v, "e", q.engine.label(), 12.0, ui.FACE_REGULAR, p.faint)
+                            menu_btn(mut v, "more", "ellipsis", "More", .Profile(i), p)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn first_run(p: Pal, mut v: ui.View<Msg>) {
+    let card = v.style(ui.Style { bg: .Some(p.raised.with_alpha(0.55)), radius: 10.0, border: .Some(p.line), border_w: 1.0 })
+    v.col("first", ui.Box { style: card, h: .Fixed(220.0) }) { mut v =>
+        blank(mut v, 218.0, "cylinder.split.1x2", "Nothing here yet", "Add a server, or open a SQLite file to look around.", p) { mut v =>
+            btn(mut v, "new", "New connection", .Primary, p, .NewProfile)
+            btn(mut v, "file", "Open a SQLite file", .Plain, p, .OpenFile)
+        }
+    }
+}

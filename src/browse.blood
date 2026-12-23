@@ -1,0 +1,107 @@
+/// Turns a table tab's filters, sorting and page into SQL.
+namespace vein
+
+/// Counting stops here, so opening a huge table stays quick.
+pub const COUNT_MAX: u64 = 1000000
+
+@derive(Copy, Eq, Show)
+pub enum Op { Contains, Is, IsNot, Starts, Greater, Less, AtLeast, AtMost, OneOf, Null, NotNull, Raw }
+
+pub const OPS: [Op; 12] = [.Contains, .Is, .IsNot, .Starts, .Greater, .Less, .AtLeast, .AtMost, .OneOf, .Null, .NotNull, .Raw]
+
+pub fn Op.label(o: Op) -> str {
+    match o {
+        .Contains => "contains", .Is => "is", .IsNot => "is not", .Starts => "starts with"
+        .Greater => ">", .Less => "<", .AtLeast => "≥", .AtMost => "≤"
+        .OneOf => "is one of", .Null => "is NULL", .NotNull => "is not NULL", .Raw => "SQL"
+    }
+}
+
+pub fn Op.takes_value(o: Op) -> bool { !(o is .Null || o is .NotNull) }
+
+pub struct Filter { pub col: str = "", pub op: Op = .Contains, pub value: str = "" }
+
+pub struct Sort { pub col: str = "", pub desc: bool = false }
+
+/// A quoted LIKE pattern matching `value` literally, with `!` as the escape character.
+priv fn pattern(before: str, value: str, after: str, engine: Engine) -> str {
+    let esc = value.replace("!", "!!").replace("%", "!%").replace("_", "!_")
+    quote_text("$before$esc$after", engine)
+}
+
+/// One filter as SQL, or "" while it is incomplete.
+pub fn Filter.sql(f: Filter, kind: Kind, engine: Engine) -> str {
+    if f.op is .Raw { return if f.value.trim().is_empty() { "" } else { "(${f.value.trim()})" } }
+    if f.col.is_empty() || (f.op.takes_value() && f.value.is_empty()) { return "" }
+    let c = quote_ident(f.col, engine)
+    let text = if engine is .Postgres { "CAST($c AS TEXT)" } else { c.clone() }
+    let match_op = if engine is .Postgres { "ILIKE" } else { "LIKE" }
+    let value = literal(.Some(f.value.clone()), if kind is .Number && !is_plain_number(f.value) { .Text } else { kind }, engine)
+    match f.op {
+        .Contains => "$text $match_op ${pattern("%", f.value, "%", engine)} ESCAPE '!'"
+        .Starts => "$text $match_op ${pattern("", f.value, "%", engine)} ESCAPE '!'"
+        .Is => "$c = $value"
+        .IsNot => "($c <> $value OR $c IS NULL)"
+        .Greater => "$c > $value"
+        .Less => "$c < $value"
+        .AtLeast => "$c >= $value"
+        .AtMost => "$c <= $value"
+        .OneOf => {
+            let items: Vec<str> = []
+            for part in f.value.split(",") {
+                let p = part.trim().clone()
+                if !p.is_empty() { items.push(literal(.Some(p.clone()), if kind is .Number && !is_plain_number(p) { .Text } else { kind }, engine)) }
+            }
+            if items.len() == 0 { "" } else { "$c IN (${std.text.join(items, ", ")})" }
+        }
+        .Null => "$c IS NULL"
+        .NotNull => "$c IS NOT NULL"
+        .Raw => ""
+    }
+}
+
+priv fn kind_in(info: TableInfo, col: str) -> Kind {
+    for c in info.columns { if c.name == col { return kind_of(c.ty) } }
+    .Text
+}
+
+priv fn where_clause(info: TableInfo, filters: Vec<Filter>, engine: Engine) -> str {
+    let parts: Vec<str> = []
+    for f in filters {
+        let s = f.sql(kind_in(info, f.col), engine)
+        if !s.is_empty() { parts.push(move s) }
+    }
+    if parts.len() == 0 { "" } else { " WHERE ${std.text.join(parts, " AND ")}" }
+}
+
+/// How many filters actually apply.
+pub fn active_filters(info: TableInfo, filters: Vec<Filter>, engine: Engine) -> u64 {
+    let n = 0u64
+    for f in filters { if !f.sql(kind_in(info, f.col), engine).is_empty() { n += 1 } }
+    n
+}
+
+/// One page. The primary key breaks ties, so pages never overlap.
+pub fn page_sql(info: TableInfo, filters: Vec<Filter>, sort: Sort, page: u64, size: u64, engine: Engine) -> str {
+    let order: Vec<str> = []
+    if !sort.col.is_empty() { order.push("${quote_ident(sort.col, engine)}${if sort.desc { " DESC" } else { "" }}") }
+    for c in info.columns { if c.pk && c.name != sort.col { order.push(quote_ident(c.name, engine)) } }
+    let by = if order.len() == 0 { "" } else { " ORDER BY ${std.text.join(order, ", ")}" }
+    let skip = if page == 0 { "" } else { " OFFSET ${page * size}" }
+    "SELECT * FROM ${table_ref(info.schema, info.name, engine)}${where_clause(info, filters, engine)}$by LIMIT $size$skip"
+}
+
+pub fn count_sql(info: TableInfo, filters: Vec<Filter>, engine: Engine) -> str {
+    "SELECT COUNT(*) FROM (SELECT 1 FROM ${table_ref(info.schema, info.name, engine)}${where_clause(info, filters, engine)} LIMIT ${COUNT_MAX + 1}) AS counted"
+}
+
+/// 1234567 as "1,234,567".
+pub fn grouped(n: u64) -> str {
+    let s = "$n"
+    let b = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        if i > 0 && (s.len() - i) % 3 == 0 { b.push_byte(',') }
+        b.push_byte(s.byte(i))
+    }
+    b.into_str_lossy()
+}

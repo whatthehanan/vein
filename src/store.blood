@@ -1,0 +1,78 @@
+/// What Vein remembers between launches: connections, query history and saved queries, as JSON in
+/// ~/Library/Application Support/Vein. Passwords go to the Keychain instead.
+namespace vein
+
+pub const KEYCHAIN_SERVICE: str = "Vein"
+const HISTORY_MAX: u64 = 500
+
+@derive(Eq, std.Json)
+pub struct HistoryItem {
+    pub profile: str = ""
+    pub sql: str = ""
+    pub at: i64 = 0
+    pub ok: bool = true
+    pub ms: u64 = 0
+}
+
+@derive(Eq, std.Json)
+pub struct SavedQuery {
+    pub name: str = ""
+    pub profile: str = ""
+    pub sql: str = ""
+}
+
+@derive(std.Json)
+pub struct Saved {
+    pub profiles: Vec<Profile> = []
+    pub history: Vec<HistoryItem> = []
+    pub queries: Vec<SavedQuery> = []
+    pub light: bool = false
+}
+
+pub fn data_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("VEIN_HOME") is .Some(d) { return d }
+    std.path.join(std.sys.Env.var("HOME") ?? "/tmp", "Library/Application Support/Vein")
+}
+
+/// Loads the saved state. A file that can't be read is set aside, never overwritten.
+pub fn load_saved() -> (Saved, str) needs { std.sys.Env, std.sys.Fs } {
+    let path = std.path.join(data_dir(), "vein.json")
+    if !(std.sys.Fs.exists(path) ?? false) { return (Saved {}, "") }
+    let text = std.sys.Fs.read_text(path) catch { _ => return (Saved {}, "Couldn't read $path.") }
+    let s: Saved = std.json.decode<Saved>(text) catch { _ => {
+        let aside = "$path.damaged"
+        std.sys.write_text(aside, text) ?? ()
+        return (Saved {}, "Your settings file was damaged. A copy is at $aside.")
+    } }
+    (move s, "")
+}
+
+pub fn store_saved(s: Saved) -> str needs { std.sys.Env, std.sys.Fs } {
+    let dir = data_dir()
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write_atomic(std.path.join(dir, "vein.json"), std.bytes.of_str(std.json.encode(s)))?
+        ""
+    } catch { e => "Couldn't save settings: $e" }
+}
+
+pub fn Saved.remember(mut s: Saved, move item: HistoryItem) {
+    if s.history.len() > 0 && s.history[s.history.len() - 1].sql == item.sql && s.history[s.history.len() - 1].profile == item.profile {
+        s.history.truncate(s.history.len() - 1)
+    }
+    s.history.push(move item)
+    if s.history.len() > HISTORY_MAX { s.history.drop_front(s.history.len() - HISTORY_MAX) }
+}
+
+pub fn password_get(id: str) -> Option<str> needs { ui.desktop.CredentialHost } {
+    try { .Some(std.text.from_utf8_lossy(ui.desktop.CredentialHost.get(KEYCHAIN_SERVICE, id)?)) } catch { _ => .None }
+}
+
+/// Saves a password, or removes it when empty. Answers false if the Keychain refused.
+pub fn password_set(id: str, password: str) -> bool needs { ui.desktop.CredentialHost } {
+    if password.is_empty() {
+        ui.desktop.CredentialHost.delete(KEYCHAIN_SERVICE, id) catch { _ => {} }
+        return true
+    }
+    try { ui.desktop.CredentialHost.set(KEYCHAIN_SERVICE, id, password)?; true } catch { _ => false }
+}

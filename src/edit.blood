@@ -1,0 +1,372 @@
+/// The SQL editor's text model: a caret, a selection and undo over plain text. No drawing here.
+/// Positions are byte offsets that always sit between characters.
+namespace vein
+
+const UNDO_MAX: u64 = 200
+
+pub struct Snap { pub text: str, pub caret: u64, pub anchor: u64 }
+
+@derive(Copy, Eq)
+pub enum EditGroup { None, Typing, Deleting }
+
+pub struct Editor {
+    pub text: str = ""
+    pub caret: u64 = 0
+    pub anchor: u64 = 0
+    /// Bumped on every text change.
+    pub rev: u64 = 0
+    pub scroll_x: f32 = 0.0
+    pub scroll_y: f32 = 0.0
+    goal: Option<u64> = .None
+    undo: Vec<Snap> = []
+    redo: Vec<Snap> = []
+    group: EditGroup = .None
+}
+
+pub fn Editor.of(text: str) -> Editor {
+    Editor { text: text.clone(), caret: text.len(), anchor: text.len() }
+}
+
+pub fn Editor.from(e: Editor) -> u64 { if e.caret < e.anchor { e.caret } else { e.anchor } }
+pub fn Editor.to(e: Editor) -> u64 { if e.caret < e.anchor { e.anchor } else { e.caret } }
+pub fn Editor.has_selection(e: Editor) -> bool { e.caret != e.anchor }
+pub fn Editor.selected(e: Editor) -> str { slice_text(e.text, e.from(), e.to()) }
+
+/// True where a character starts, and at the end.
+priv fn boundary(s: str, at: u64) -> bool { at >= s.len() || (s.byte(at) & 0xC0u8) != 0x80u8 }
+
+pub fn prev_char(s: str, at: u64) -> u64 {
+    if at == 0 { return 0 }
+    let i = at - 1
+    while i > 0 && !boundary(s, i) { i -= 1 }
+    i
+}
+
+pub fn next_char(s: str, at: u64) -> u64 {
+    if at >= s.len() { return s.len() }
+    let i = at + 1
+    while !boundary(s, i) { i += 1 }
+    i
+}
+
+pub fn line_start(s: str, at: u64) -> u64 {
+    let i = if at > s.len() { s.len() } else { at }
+    while i > 0 && s.byte(i - 1) != '\n' { i -= 1 }
+    i
+}
+
+pub fn line_end(s: str, at: u64) -> u64 {
+    let i = at
+    while i < s.len() && s.byte(i) != '\n' { i += 1 }
+    i
+}
+
+/// Characters between two offsets.
+pub fn char_count(s: str, from: u64, to: u64) -> u64 {
+    let n = 0u64
+    for i in from..to { if boundary(s, i) { n += 1 } }
+    n
+}
+
+/// The offset `cols` characters after `start`, stopping at the end of the line.
+pub fn at_col(s: str, start: u64, cols: u64) -> u64 {
+    let i = start
+    let n = 0u64
+    while n < cols && i < s.len() && s.byte(i) != '\n' { i = next_char(s, i); n += 1 }
+    i
+}
+
+/// Zero-based line and column of the caret.
+pub fn Editor.line_col(e: Editor) -> (u64, u64) {
+    let line = 0u64
+    for i in 0..e.caret { if e.text.byte(i) == '\n' { line += 1 } }
+    (line, char_count(e.text, line_start(e.text, e.caret), e.caret))
+}
+
+/// Where each line starts.
+pub fn line_starts(s: str) -> Vec<u64> {
+    let out: Vec<u64> = [0]
+    for i in 0..s.len() { if s.byte(i) == '\n' { out.push(i + 1) } }
+    out
+}
+
+pub fn Editor.offset_at(e: Editor, line: u64, col: u64) -> u64 {
+    let starts = line_starts(e.text)
+    if line >= starts.len() { return e.text.len() }
+    at_col(e.text, starts[line], col)
+}
+
+pub fn Editor.move_to(mut e: Editor, at: u64, select: bool) {
+    e.caret = if at > e.text.len() { e.text.len() } else { at }
+    if !select { e.anchor = e.caret }
+    e.goal = .None
+    e.group = .None
+}
+
+pub fn Editor.select_all(mut e: Editor) {
+    e.anchor = 0
+    e.caret = e.text.len()
+    e.group = .None
+}
+
+pub fn Editor.left(mut e: Editor, select: bool) {
+    let to = if !select && e.has_selection() { e.from() } else { prev_char(e.text, e.caret) }
+    e.move_to(to, select)
+}
+
+pub fn Editor.right(mut e: Editor, select: bool) {
+    let to = if !select && e.has_selection() { e.to() } else { next_char(e.text, e.caret) }
+    e.move_to(to, select)
+}
+
+pub fn word_left(s: str, at: u64) -> u64 {
+    let i = at
+    while i > 0 && !is_word(s, prev_char(s, i)) { i = prev_char(s, i) }
+    while i > 0 && is_word(s, prev_char(s, i)) { i = prev_char(s, i) }
+    i
+}
+
+pub fn word_right(s: str, at: u64) -> u64 {
+    let i = at
+    while i < s.len() && !is_word(s, i) { i = next_char(s, i) }
+    while i < s.len() && is_word(s, i) { i = next_char(s, i) }
+    i
+}
+
+/// Letters, digits, underscore and everything outside ASCII.
+priv fn is_word(s: str, at: u64) -> bool { at < s.len() && (is_word_byte(s.byte(at)) || s.byte(at) >= 0x80u8) }
+
+pub fn Editor.select_word(mut e: Editor, at: u64) {
+    let a = at
+    while a > 0 && is_word(e.text, prev_char(e.text, a)) { a = prev_char(e.text, a) }
+    let b = at
+    while is_word(e.text, b) { b = next_char(e.text, b) }
+    if a == b { b = next_char(e.text, b) }
+    e.anchor = a
+    e.caret = b
+    e.group = .None
+}
+
+pub fn Editor.select_line(mut e: Editor, at: u64) {
+    e.anchor = line_start(e.text, at)
+    let end = line_end(e.text, at)
+    e.caret = if end < e.text.len() { end + 1 } else { end }
+    e.group = .None
+}
+
+/// Moves by whole lines, keeping the column the move started from.
+pub fn Editor.vertical(mut e: Editor, by: i64, select: bool) {
+    let start = line_start(e.text, e.caret)
+    let col = match e.goal { .Some(c) => c, .None => char_count(e.text, start, e.caret) }
+    let at = start
+    let n = by
+    while n < 0 {
+        if at == 0 { e.move_to(0, select); return }
+        at = line_start(e.text, at - 1)
+        n += 1
+    }
+    while n > 0 {
+        let end = line_end(e.text, at)
+        if end >= e.text.len() { e.move_to(e.text.len(), select); return }
+        at = end + 1
+        n -= 1
+    }
+    e.move_to(at_col(e.text, at, col), select)
+    e.goal = .Some(col)
+}
+
+priv fn Editor.checkpoint(mut e: Editor, group: EditGroup) {
+    if group is .None || e.group != group {
+        e.undo.push(Snap { text: e.text.clone(), caret: e.caret, anchor: e.anchor })
+        if e.undo.len() > UNDO_MAX { e.undo.drop_front(1) }
+    }
+    e.redo = []
+    e.group = group
+}
+
+/// Swaps bytes `from..to` for `with` and leaves the caret after it.
+priv fn Editor.splice(mut e: Editor, from: u64, to: u64, with: str) {
+    let b = std.bytes.Bytes.with_capacity(e.text.len() + with.len())
+    b.push_str(e.text[0..from])
+    b.push_str(with)
+    b.push_str(e.text[to..e.text.len()])
+    e.text = b.into_str_lossy()
+    e.caret = from + with.len()
+    e.anchor = e.caret
+    e.goal = .None
+    e.rev += 1
+}
+
+pub fn Editor.replace(mut e: Editor, from: u64, to: u64, with: str) {
+    e.checkpoint(.None)
+    e.splice(from, to, with)
+}
+
+pub fn Editor.set_all(mut e: Editor, text: str) {
+    if text == e.text { return }
+    e.replace(0, e.text.len(), text)
+}
+
+/// Inserts typed or pasted text over the selection. Runs of typing undo together.
+pub fn Editor.insert(mut e: Editor, text: str) {
+    let clean = text.replace("\r\n", "\n").replace("\r", "\n")
+    let single = clean.len() <= 4 && !clean.contains("\n") && clean != " " && !e.has_selection()
+    let (a, b) = (e.from(), e.to())
+    // Typing a closing character over the one that was added for you steps past it.
+    if !e.has_selection() && clean.len() == 1 && (clean == ")" || clean == "'" || clean == "]")
+        && b < e.text.len() && e.text.byte(b) == clean.byte(0) && auto_closed(e.text, b) {
+        e.move_to(b + 1, false)
+        return
+    }
+    e.checkpoint(if single { .Typing } else { .None })
+    e.splice(a, b, clean)
+    let at_end = e.caret >= e.text.len() || is_gap(e.text.byte(e.caret))
+    let after_word = a > 0 && (is_word(e.text, prev_char(e.text, a)) || e.text.byte(a - 1) == '\'')
+    let close = if clean == "(" { ")" } else if clean == "[" { "]" } else if clean == "'" && !after_word { "'" } else { "" }
+    if at_end && !close.is_empty() {
+        let here = e.caret
+        e.splice(here, here, close)
+        e.caret = here
+        e.anchor = here
+    }
+}
+
+priv fn is_gap(c: u8) -> bool { c == ' ' || c == '\n' || c == ')' || c == ',' || c == ';' || c == '\t' || c == ']' }
+
+/// True when the closer at `at` directly follows its opener or sits at the end of a run it closes.
+priv fn auto_closed(s: str, at: u64) -> bool {
+    let c = s.byte(at)
+    let open = if c == ')' { '(' } else if c == ']' { '[' } else { '\'' }
+    let i = at
+    let depth = 0u64
+    while i > 0 {
+        i -= 1
+        let k = s.byte(i)
+        if k == '\n' { return false }
+        if k == open { if depth == 0 { return true }; depth -= 1 }
+        else if k == c { depth += 1 }
+    }
+    false
+}
+
+/// Return: keeps the current line's indentation.
+pub fn Editor.newline(mut e: Editor) {
+    let start = line_start(e.text, e.from())
+    let i = start
+    while i < e.from() && (e.text.byte(i) == ' ' || e.text.byte(i) == '\t') { i += 1 }
+    let indent = slice_text(e.text, start, i)
+    e.checkpoint(.None)
+    let (a, b) = (e.from(), e.to())
+    e.splice(a, b, "\n$indent")
+}
+
+pub fn Editor.backspace(mut e: Editor, word: bool, line: bool) {
+    let from = if e.has_selection() { e.from() } else if line { line_start(e.text, e.caret) } else if word { word_left(e.text, e.caret) } else { prev_char(e.text, e.caret) }
+    let to = e.to()
+    if from == to { return }
+    // Deleting an opener right before its own closer removes both.
+    let pair = !e.has_selection() && !word && !line && to < e.text.len() && to - from == 1
+        && ((e.text.byte(from) == '(' && e.text.byte(to) == ')') || (e.text.byte(from) == '\'' && e.text.byte(to) == '\'') || (e.text.byte(from) == '[' && e.text.byte(to) == ']'))
+    e.checkpoint(if e.has_selection() || word || line { .None } else { .Deleting })
+    e.splice(from, if pair { to + 1 } else { to }, "")
+}
+
+pub fn Editor.delete(mut e: Editor, word: bool) {
+    let to = if e.has_selection() { e.to() } else if word { word_right(e.text, e.caret) } else { next_char(e.text, e.caret) }
+    let from = e.from()
+    if from == to { return }
+    e.checkpoint(if e.has_selection() || word { .None } else { .Deleting })
+    e.splice(from, to, "")
+}
+
+pub fn Editor.undo_last(mut e: Editor) {
+    let was = e.undo.pop() catch { _ => return }
+    e.redo.push(Snap { text: e.text.clone(), caret: e.caret, anchor: e.anchor })
+    e.restore(move was)
+}
+
+pub fn Editor.redo_last(mut e: Editor) {
+    let was = e.redo.pop() catch { _ => return }
+    e.undo.push(Snap { text: e.text.clone(), caret: e.caret, anchor: e.anchor })
+    e.restore(move was)
+}
+
+priv fn Editor.restore(mut e: Editor, move s: Snap) {
+    e.text = s.text.clone()
+    e.caret = s.caret
+    e.anchor = s.anchor
+    e.rev += 1
+    e.group = .None
+    e.goal = .None
+}
+
+/// Rewrites every line the selection touches. `f` gets a line and returns its new text.
+priv fn Editor.map_lines(mut e: Editor, f: |str| -> str) {
+    let a = line_start(e.text, e.from())
+    let last = if e.has_selection() && e.to() > a && e.text.byte(e.to() - 1) == '\n' { e.to() - 1 } else { e.to() }
+    let b = line_end(e.text, last)
+    let out: Vec<str> = []
+    for l in slice_text(e.text, a, b).split("\n") { out.push(f(l)) }
+    let next = std.text.join(out, "\n")
+    let had = e.has_selection()
+    let col = e.caret - a
+    let was = b - a
+    e.checkpoint(.None)
+    e.splice(a, b, next)
+    if had { e.anchor = a } else {
+        let shifted = if next.len() >= was { col + (next.len() - was) } else if col > was - next.len() { col - (was - next.len()) } else { 0 }
+        e.caret = a + shifted
+        e.anchor = e.caret
+    }
+}
+
+pub fn Editor.tab(mut e: Editor, back: bool) {
+    if back {
+        e.map_lines(|l| if l.starts_with("  ") { slice_text(l, 2, l.len()) } else if l.starts_with(" ") || l.starts_with("\t") { slice_text(l, 1, l.len()) } else { l.clone() })
+    } else if e.selected().contains("\n") {
+        e.map_lines(|l| if l.is_empty() { "" } else { "  $l" })
+    } else {
+        e.checkpoint(.None)
+        let (a, b) = (e.from(), e.to())
+        e.splice(a, b, "  ")
+    }
+}
+
+pub fn Editor.toggle_comment(mut e: Editor) {
+    let a = line_start(e.text, e.from())
+    let all = true
+    for l in slice_text(e.text, a, line_end(e.text, e.to())).split("\n") {
+        if !l.trim().is_empty() && !l.trim().starts_with("--") { all = false }
+    }
+    if all {
+        e.map_lines(|l| uncomment(l))
+    } else {
+        e.map_lines(|l| if l.trim().is_empty() { l.clone() } else { "-- $l" })
+    }
+}
+
+/// Drops the first `--` and the space after it.
+priv fn uncomment(l: str) -> str {
+    for i in 0..l.len() {
+        if i + 1 < l.len() && l.byte(i) == '-' && l.byte(i + 1) == '-' {
+            let rest = if i + 2 < l.len() && l.byte(i + 2) == ' ' { i + 3 } else { i + 2 }
+            return "${slice_text(l, 0, i)}${slice_text(l, rest, l.len())}"
+        }
+    }
+    l.clone()
+}
+
+/// The word being typed: its start, and the qualifier before a dot, if any.
+pub struct Partial { pub from: u64, pub word: str, pub owner: str }
+
+pub fn Editor.partial(e: Editor) -> Partial {
+    let from = e.caret
+    while from > 0 && is_word_byte(e.text.byte(from - 1)) { from -= 1 }
+    let owner = ""
+    if from > 0 && e.text.byte(from - 1) == '.' {
+        let o = from - 1
+        while o > 0 && is_word_byte(e.text.byte(o - 1)) { o -= 1 }
+        owner = slice_text(e.text, o, from - 1)
+    }
+    Partial { from, word: slice_text(e.text, from, e.caret), owner }
+}

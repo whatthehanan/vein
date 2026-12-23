@@ -1,0 +1,6 @@
+.blood/
+/vein
+/build/
+*.png
+.DS_Store
+build/

@@ -1,0 +1,60 @@
+/// The real screens, clicked and scrolled in a window that is never shown.
+namespace vein
+
+priv fn hear(mut s: State, move m: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    let fx: Vec<Fx> = []
+    update(mut s, move m, mut fx)
+    cmds
+}
+
+/// A connected database with a 200-row table open.
+priv fn opened() -> State {
+    let rows: Vec<Vec<Option<str>>> = []
+    for i in 0..200u64 { rows.push([.Some("$i"), .Some("name $i")]) }
+    let g = Grid.of(ResultSet { cols: [Column { name: "id", kind: .Number }, Column { name: "name" }], rows }, [])
+    let t = Tab { id: 1, kind: .Table, title: "people", table: "people", described: true, ran: true, grids: [g] }
+    State { conns: [Conn { slot: 0, profile: Profile { id: "a", name: "Demo" }, phase: .Ready, tabs: [t] }], cur: .Some(0) }
+}
+
+priv fn tap(mut w: ui.Scene<Msg>, mut s: State, x: f32, y: f32) {
+    w.input_with(mut s, .Move { x, y }, draw, hear)
+    w.input_with(mut s, .Down { x, y }, draw, hear)
+    w.input_with(mut s, .Up { x, y }, draw, hear)
+}
+
+test "the icon buttons that open menus do so, and a click elsewhere closes them" {
+    let s = opened()
+    let w = ui.Scene.open_in<Msg>(1, 8192, 1240.0, 780.0)
+    let sh = ui.Window.headless(.Dark)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    tap(mut w, mut s, 1213.0, 68.0)
+    let export = match s.overlay { .Menu(m) => m.what is .Export && m.y > 80.0 && m.y < 90.0, _ => false }
+    assert export
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    tap(mut w, mut s, 500.0, 600.0)
+    assert s.overlay is .None
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    tap(mut w, mut s, 265.0, 23.0)
+    let conn = match s.overlay { .Menu(m) => m.what is .Conn, _ => false }
+    assert conn
+}
+
+test "scrolling over a menu or dialog never moves the rows behind it" {
+    let overlays: Vec<Overlay> = [.Menu(Menu { what: .Export, x: 700.0, y: 90.0 }), .Palette { text: "", pick: 0 }, .Shortcuts]
+    for i in 0..overlays.len() {
+        let s = opened()
+        // Short enough that the menu itself scrolls.
+        let w = ui.Scene.open_in<Msg>(1, 8192, 1240.0, 300.0)
+        let sh = ui.Window.headless(.Dark)
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        w.input_with(mut s, .Wheel { x: 760.0, y: 200.0, dy: 50.0 }, draw, hear)
+        let before = s.conns[0].tabs[0].grids[0].y
+        assert before > 0.0
+        s.overlay = overlays[i].clone()
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        for _ in 0..12u64 { w.input_with(mut s, .Wheel { x: 760.0, y: 200.0, dy: 60.0 }, draw, hear) }
+        w.input_with(mut s, .Wheel { x: 400.0, y: 250.0, dy: 60.0 }, draw, hear)
+        assert s.conns[0].tabs[0].grids[0].y == before
+    }
+}

@@ -1,0 +1,146 @@
+/// Background threads: one per open connection, plus one for connection tests and cancels, so
+/// neither a slow query nor a dead host ever blocks the window.
+namespace vein
+
+/// Connections that can be open at once.
+pub const SLOTS: u64 = 8
+
+pub enum Req {
+    Connect { gen: u64, profile: Profile, password: str, create: bool }
+    Catalog { schema: str }
+    Describe { tab: u64, schema: str, table: str }
+    /// Runs statements in order and stops at the first error. `atomic` wraps them in a
+    /// transaction in which every statement must touch exactly one row.
+    Run { tab: u64, seq: u64, stmts: Vec<str>, limit: u64, atomic: bool }
+    Disconnect
+    Test { profile: Profile, password: str }
+    Cancel { profile: Profile, password: str, key: CancelKey }
+}
+
+pub enum Body {
+    Connected { key: CancelKey, catalog: Catalog }
+    ConnectFailed { error: str }
+    Reconnected { key: CancelKey }
+    Catalog { catalog: Catalog }
+    CatalogFailed { error: str }
+    Described { tab: u64, info: TableInfo }
+    DescribeFailed { tab: u64, error: str }
+    Ran { tab: u64, seq: u64, results: Vec<ResultSet> }
+    Tested { error: str }
+    CancelFailed { error: str }
+}
+
+/// `gen` is the one from the `Connect` this connection began with.
+pub struct Reply { pub slot: u64, pub gen: u64, pub body: Body }
+
+priv fn answer(out: std.sync.Sink<Reply>, slot: u64, gen: u64, move body: Body) {
+    let _ = out.try_send(Reply { slot, gen, body: move body })
+}
+
+/// Serves one slot until its channel closes.
+pub fn slot_worker(slot: u64, inbox: std.sync.Channel<Req>, out: std.sync.Sink<Reply>) needs { DbSys } {
+    loop {
+        let req = inbox.recv() catch { _ => return }
+        match move req {
+            .Connect { gen, profile, password, create } => {
+                let opened = try session_open(profile, password, create)
+                match move opened {
+                    .Err(e) => answer(out, slot, gen, .ConnectFailed { error: e.message.clone() })
+                    .Ok(s) => serve(slot, gen, inbox, out, move s, move profile, move password)
+                }
+            }
+            .Test { profile, password } => {
+                let error = try {
+                    let s = session_open(profile, password, false)?
+                    session_close(move s)
+                    ""
+                } catch { e => e.message.clone() }
+                answer(out, slot, 0, .Tested { error })
+            }
+            .Cancel { profile, password, key } => {
+                try { cancel_remote(profile, password, key)? } catch { e => answer(out, slot, 0, .CancelFailed { error: e.message.clone() }) }
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn serve(slot: u64, gen: u64, inbox: std.sync.Channel<Req>, out: std.sync.Sink<Reply>, move first: Session, move profile: Profile, move password: str) needs { DbSys } {
+    let s = move first
+    defer session_close(move s)
+    let schema = ""
+    try {
+        let cat = load_catalog(mut s, "")?
+        schema = cat.schema.clone()
+        answer(out, slot, gen, .Connected { key: s.cancel_key(), catalog: move cat })
+    } catch { e => {
+        answer(out, slot, gen, .ConnectFailed { error: e.message.clone() })
+        return
+    } }
+    loop {
+        let req = inbox.recv() catch { _ => return }
+        if req is .Disconnect { return }
+        if s.dead() {
+            // The server dropped an idle connection. Whatever comes back is reported by the request itself.
+            try {
+                let next = session_open(profile, password, false)?
+                let old = std.mem.replace(mut s, move next)
+                session_close(move old)
+                use_schema(mut s, schema)?
+                answer(out, slot, gen, .Reconnected { key: s.cancel_key() })
+            } catch { _ => {} }
+        }
+        match move req {
+            .Catalog { schema: want } => try {
+                let cat = load_catalog(mut s, want)?
+                schema = cat.schema.clone()
+                answer(out, slot, gen, .Catalog { catalog: move cat })
+            } catch { e => answer(out, slot, gen, .CatalogFailed { error: e.message.clone() }) }
+            .Describe { tab, schema: sc, table } => try {
+                answer(out, slot, gen, .Described { tab, info: describe(mut s, sc, table)? })
+            } catch { e => answer(out, slot, gen, .DescribeFailed { tab, error: e.message.clone() }) }
+            .Run { tab, seq, stmts, limit, atomic } => {
+                let results = if atomic { run_atomic(mut s, stmts) } else { run_all(mut s, stmts, limit) }
+                answer(out, slot, gen, .Ran { tab, seq, results: move results })
+            }
+            _ => {}
+        }
+    }
+}
+
+pub fn run_all(mut s: Session, stmts: Vec<str>, limit: u64) -> Vec<ResultSet> needs { DbSys } {
+    let out: Vec<ResultSet> = []
+    for sql in stmts {
+        if s.dead() { out.push(ResultSet.failed(sql, "The connection was lost. Run it again to reconnect.")); break }
+        let r = s.run(sql, limit)
+        let stop = r.is_err()
+        out.push(move r)
+        if stop { break }
+    }
+    out
+}
+
+/// All or nothing: an error, or a statement that doesn't hit exactly one row, rolls everything back.
+pub fn run_atomic(mut s: Session, stmts: Vec<str>) -> Vec<ResultSet> needs { DbSys } {
+    let out: Vec<ResultSet> = []
+    let begin = s.run("BEGIN", 1)
+    if begin.is_err() { return [move begin] }
+    for sql in stmts {
+        let r = s.run(sql, 1)
+        if !r.is_err() && r.affected != 1 {
+            r.error = if r.affected == 0 { "This row no longer exists or was changed by someone else. Refresh and try again." } else { "This would have changed ${r.affected} rows instead of 1." }
+        }
+        let bad = r.is_err()
+        out.push(move r)
+        if bad {
+            let _ = s.run("ROLLBACK", 1)
+            return out
+        }
+    }
+    let commit = s.run("COMMIT", 1)
+    if commit.is_err() {
+        let _ = s.run("ROLLBACK", 1)
+        out.push(move commit)
+    }
+    out
+}

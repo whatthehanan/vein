@@ -1,0 +1,132 @@
+/// The text editor: line numbers, syntax colors, selection and the caret.
+namespace vein
+
+pub const GUT: f32 = 48.0
+pub const TOP_PAD: f32 = 8.0
+const MONO_PT: f32 = 13.0
+
+/// Width of one character in the editor's font.
+pub fn mono_w(mut v: ui.View<Msg>) -> f32 {
+    let w = v.measure_text("0000000000", ui.Font.sized(MONO_PT, ui.FACE_MONO)) / 10.0
+    if w > 3.0 { w } else { 7.8 }
+}
+
+priv fn tok_color(k: Tok, p: Pal) -> ui.Color {
+    match k {
+        .Keyword => p.keyword, .Func => p.func, .Text => p.string, .Number => p.number
+        .Comment => p.faint, .Punct => p.dim, .Ident => p.text, _ => p.text
+    }
+}
+
+/// `sql` turns on colors, and marks the statement that ⌘↩ would run.
+pub fn editor_view(e: Editor, sql: Option<Engine>, pressed: bool, w: f32, h: f32, p: Pal, mut v: ui.View<Msg>) {
+    let adv = mono_w(mut v)
+    let clip = v.style(ui.Style { clip_children: true })
+    let starts = line_starts(e.text)
+    let top = (e.scroll_y / LINE_H).to_u64()
+    let cut = e.scroll_y - top.to_f32() * LINE_H
+    let shift = (e.scroll_x / adv).to_u64()
+    let rows = (h / LINE_H).to_u64() + 2
+    let until = min_u64(top + rows, starts.len())
+    // Coloring a huge script on every keystroke would be slow, so past this size it stays plain.
+    let toks: Vec<Token> = if sql is .Some(eng) && e.text.len() < 200000 { lex(e.text, eng) } else { [] }
+    let mine: Option<Span> = if sql is .Some(eng) { if e.has_selection() { .None } else { statement_at(split(e.text, eng), e.caret) } } else { .None }
+    let (line, col) = e.line_col()
+    v.stack("editor", ui.Box { h: .Fixed(h), style: clip }) { mut v =>
+        v.stack("text", ui.Box { h: .Fixed(h), style: clip }) { mut v =>
+            v.col("marks", ui.Box { h: .Fixed(h), pad: ui.Insets { left: 0.0, top: TOP_PAD, right: 0.0, bottom: 0.0 } }) { mut v =>
+                marks(e, mine, starts, top, until, cut, shift, line, adv, p, mut v)
+            }
+            v.col("lines", ui.Box { h: .Fixed(h), pad: ui.Insets { left: 0.0, top: TOP_PAD, right: 0.0, bottom: 0.0 } }) { mut v =>
+                let num = v.style(ui.Style { font: ui.Font.aligned(11.0, ui.FACE_TABULAR_MONO, .Right), color: .Some(p.faint.with_alpha(0.8)) })
+                let num_on = v.style(ui.Style { font: ui.Font.aligned(11.0, ui.FACE_TABULAR_MONO, .Right), color: .Some(p.text) })
+                let k = 0u64
+                for l in top..until {
+                    let a = starts[l]
+                    let b = if l + 1 < starts.len() { starts[l + 1] - 1 } else { e.text.len() }
+                    v.row_ix(l, ui.Box { h: .Fixed(if l == top { LINE_H - cut } else { LINE_H }), align: .End, style: clip }) { mut v =>
+                        v.text_box("#", "${l + 1}", .Fixed(GUT - 16.0), .Fixed(LINE_H), if l == line { num_on } else { num })
+                        gap_w(mut v, 16.0)
+                        if toks.len() == 0 { piece(mut v, 0, e.text, a, b, a, shift, adv, p.text) }
+                        else {
+                            while k < toks.len() && toks[k].to <= a { k += 1 }
+                            let i = k
+                            while i < toks.len() && toks[i].from < b {
+                                let from = if toks[i].from > a { toks[i].from } else { a }
+                                let to = if toks[i].to < b { toks[i].to } else { b }
+                                if to > from { piece(mut v, from - a, e.text, from, to, a, shift, adv, tok_color(toks[i].kind, p)) }
+                                i += 1
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        v.on_input { move ev =>
+            let row = clamp((ev.y - TOP_PAD + e.scroll_y) / LINE_H, 0.0, 1.0e7).to_u64()
+            let cell = clamp((ev.x - GUT) / adv + 0.5, 0.0, 1.0e6).to_u64() + shift
+            match ev.kind {
+                .Down { clicks, .. } => .Send(.Editor(.Down { line: row, col: cell, clicks, shift: ev.mods.shift }, ev.rect.w, ev.rect.h))
+                .Move => if pressed { .Send(.Editor(.Drag { line: row, col: cell }, ev.rect.w, ev.rect.h)) } else { .Pass }
+                .Up { .. } | .Cancel => .Send(.Released)
+                .Wheel { dx, dy, .. } => .Send(.Editor(.Wheel { dx, dy }, ev.rect.w, ev.rect.h))
+                .Key { key, .. } => if editor_wants(key, ev.mods) { .Send(.Editor(.Key { key, mods: ev.mods }, ev.rect.w, ev.rect.h)) } else { .Pass }
+                .Text { text } => .Send(.Editor(.Text(text.clone()), ev.rect.w, ev.rect.h))
+                .Focus => .Send(.Editor(.Focus(true), ev.rect.w, ev.rect.h))
+                .Blur => .Send(.Editor(.Focus(false), ev.rect.w, ev.rect.h))
+                _ => .Pass
+            }
+        }
+        // The caret, drawn last so nothing covers it.
+        if line >= top && line < until && col >= shift {
+            let x = GUT + (col - shift).to_f32() * adv - 1.0
+            let y = TOP_PAD + (line - top).to_f32() * LINE_H - cut + 2.0
+            if y >= 0.0 && x < w {
+                let st = v.style(ui.Style { bg: .Some(p.accent), radius: 1.0 })
+                at(mut v, "caret", x, y) { mut v => v.rect("c", ui.Box { w: .Fixed(2.0), h: .Fixed(LINE_H - 4.0), style: st }) }
+            }
+        }
+    }
+}
+
+/// One run of same-colored text, `shift` characters scrolled off to the left.
+priv fn piece(mut v: ui.View<Msg>, ix: u64, s: str, from: u64, to: u64, start: u64, shift: u64, adv: f32, color: ui.Color) {
+    let a = from
+    if shift > 0 {
+        let before = char_count(s, start, from)
+        if before < shift { a = at_col(s, from, shift - before); if a > to { a = to } }
+    }
+    if a >= to { return }
+    let n = char_count(s, a, to)
+    // The box is exactly as wide as its characters, so the caret math always lines up.
+    let st = v.style(ui.Style { font: ui.Font.sized(MONO_PT, ui.FACE_MONO), color: .Some(color), skip_text_measure: true })
+    let shown = slice_text(s, a, to)
+    v.text_box("${ix}", if shown.contains("\t") { shown.replace("\t", " ") } else { shown }, .Fixed(n.to_f32() * adv), .Fixed(LINE_H), st)
+}
+
+/// The current line, the selection, and a bar beside the statement about to run.
+priv fn marks(e: Editor, mine: Option<Span>, starts: Vec<u64>, top: u64, until: u64, cut: f32, shift: u64, line: u64, adv: f32, p: Pal, mut v: ui.View<Msg>) {
+    let sel = fill(mut v, p.sel)
+    let here = fill(mut v, p.stripe)
+    let bar = v.style(ui.Style { bg: .Some(p.accent.with_alpha(0.75)), radius: 1.0 })
+    let (from, to) = (e.from(), e.to())
+    for l in top..until {
+        let a = starts[l]
+        let b = if l + 1 < starts.len() { starts[l + 1] - 1 } else { e.text.len() }
+        let high = if l == top { LINE_H - cut } else { LINE_H }
+        v.row_ix(l, ui.Box { h: .Fixed(high), style: if l == line && !e.has_selection() { here } else { ui.StyleId.none() } }) { mut v =>
+            let runs = if mine is .Some(m) { m.from <= b && m.to > a && b > a } else { false }
+            if runs { v.rect("run", ui.Box { w: .Fixed(2.5), h: .Fill, style: bar }) } else { gap_w(mut v, 2.5) }
+            if e.has_selection() && from <= b && to > a {
+                let x0 = char_count(e.text, a, if from > a { from } else { a })
+                let x1 = char_count(e.text, a, if to < b { to } else { b }) + (if to > b { 1 } else { 0 })
+                let left = if x0 > shift { x0 - shift } else { 0 }
+                let right = if x1 > shift { x1 - shift } else { 0 }
+                if right > left {
+                    gap_w(mut v, GUT - 2.5 + left.to_f32() * adv)
+                    v.rect("sel", ui.Box { w: .Fixed((right - left).to_f32() * adv), h: .Fill, style: sel })
+                }
+            }
+        }
+    }
+}
