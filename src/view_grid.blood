@@ -24,7 +24,8 @@ pub fn grid_view(s: State, c: u64, t: u64, w: f32, h: f32, p: Pal, mut v: ui.Vie
                 column_lines(g, first, last, skip, p, mut v)
             }
             v.on_input { move e =>
-                match e.kind {
+                if asks_menu(e) { .Send(.Grid(.Menu { x: e.x, y: e.y, at_x: e.rect.x + e.x, at_y: e.rect.y + e.y }, e.rect.w, e.rect.h)) }
+                else { match e.kind {
                     .Down { clicks, .. } => .Send(.Grid(.Down { x: e.x, y: e.y, clicks, mods: e.mods }, e.rect.w, e.rect.h))
                     .Move => if s.pressed { .Send(.Grid(.Drag { y: e.y }, e.rect.w, e.rect.h)) } else { .Pass }
                     .Up { .. } | .Cancel => .Send(.Released)
@@ -32,7 +33,7 @@ pub fn grid_view(s: State, c: u64, t: u64, w: f32, h: f32, p: Pal, mut v: ui.Vie
                     .Key { key, .. } => if grid_wants(key, e.mods) { .Send(.Grid(.Key { key, mods: e.mods }, e.rect.w, e.rect.h)) } else { .Pass }
                     .Text { text } => .Send(.Grid(.Text(text.clone()), e.rect.w, e.rect.h))
                     _ => .Pass
-                }
+                } }
             }
             if g.editing { cell_field(g, p, mut v) }
             scroll_marks(g, cells_w, body_h, p, mut v)
@@ -65,13 +66,14 @@ priv fn grid_head(tab: Tab, g: Grid, sizing: bool, first: u64, last: u64, skip: 
         }
     }
     v.on_input { move e =>
-        match e.kind {
+        if asks_menu(e) { .Send(.HeadMenu(e.x, e.rect.x + e.x, e.rect.y + e.y)) }
+        else { match e.kind {
             .Down { clicks, .. } => .Send(.Head(e.x, clicks))
             .Move => if sizing { .Send(.HeadDrag(e.x)) } else { .Pass }
             .Up { .. } | .Cancel => .Send(.HeadUp)
             .Wheel { dx, .. } => .Send(.Grid(.Wheel { dx, dy: 0.0 }, 0.0, 0.0))
             _ => .Pass
-        }
+        } }
     }
 }
 

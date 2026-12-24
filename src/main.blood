@@ -4,7 +4,12 @@ namespace vein
 
 @derive(Copy, Eq) pub enum Win { Main }
 
-bundle AppSys = { DbSys, std.sys.Env, std.sys.Fs, std.sys.Process, ui.WindowHost, ui.desktop.Host, ui.desktop.CredentialHost }
+/// Right clicks, which Blood's window doesn't deliver by itself. See `native/right_click_mac.m`.
+pub extern service PointerSys {
+    fn watch_right_clicks() = "vein_watch_right_clicks"
+}
+
+bundle AppSys = { DbSys, PointerSys, std.sys.Env, std.sys.Fs, std.sys.Process, ui.WindowHost, ui.desktop.Host, ui.desktop.CredentialHost }
 
 /// The node each kind of focus lands on. These paths mirror the keys used in the views.
 fn focus_id(f: Focus) -> ui.Id {
@@ -143,6 +148,7 @@ fn window(mut s: State, boxes: Vec<std.sync.Channel<Req>>, replies: std.sync.Cha
     defer r.close()
     loop {
         let handle = r.window_handle(.Main)
+        if handle != 0 { PointerSys.watch_right_clicks() }
         let going = r.next(mut s, |s, mut sh| {
             sh.window_with(.Main, "Vein", ui.app.WindowSpec {
                 kind: .Standard { initial_size: ui.app.Size { w: 1240.0, h: 780.0 }, min: .Some(ui.app.Size { w: 860.0, h: 520.0 }), toolbar: .Unified { sidebar_w: RAIL_W }, tabbed: true }
@@ -162,7 +168,7 @@ fn window(mut s: State, boxes: Vec<std.sync.Channel<Req>>, replies: std.sync.Cha
 
 pub fn main() -> u8 {
     provide {
-        SqliteSys, std.sys.SystemEnv, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live
+        SqliteSys, PointerSys, std.sys.SystemEnv, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live
         std.sys.Random.Live, std.sys.TlsRoots.Live, std.sys.Dns.Live, std.os.Libc, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.KeychainSys
         std.tasks.Tasks = std.tasks.PoolTasks
     } {

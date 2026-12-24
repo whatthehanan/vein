@@ -105,10 +105,13 @@ pub fn update(mut s: State, move m: Msg, mut fx: Vec<Fx>) {
         .PickMenu(i) => {
             let was = std.mem.replace(mut s.overlay, .None)
             if was is .Menu(m) {
+                // Keys go back to where the menu came from, unless the choice moves them on.
+                match m.what { .Rows | .Head(_) => s.focus = .Some(.Grid), .Sql => s.focus = .Some(.Editor), _ => {} }
                 let list = s.menu_entries(m.what)
                 if i < list.len() { let next = list[i].msg.clone(); update(mut s, move next, mut fx) }
             }
         }
+        .ConnMenu(i, x, y) => if i < s.conns.len() { s.cur = .Some(i); s.hints = []; s.overlay = .Menu(Menu { what: .Conn, x, y }) }
         .PickSide(i) => s.side = match i { 0 => .Tables, 1 => .Queries, _ => .History }
         .Search(v) => if s.cur is .Some(c) { s.conns[c].search = v.clone() }
         .SideDrag(x) => s.sidebar_w = clamp(x - 56.0, 180.0, 420.0)
@@ -155,6 +158,20 @@ pub fn update(mut s: State, move m: Msg, mut fx: Vec<Fx>) {
                 return
             }
             close_tab(mut s, c, at, mut fx)
+        }
+        .CloseOthers(i) => {
+            let .Some(c) = s.cur else { return }
+            if i >= s.conns[c].tabs.len() { return }
+            let keep = s.conns[c].tabs[i].id
+            let kept = 0u64
+            let k = s.conns[c].tabs.len()
+            while k > 0 {
+                k -= 1
+                if s.conns[c].tabs[k].id == keep { continue }
+                if s.conns[c].tabs[k].dirty() { kept += 1 } else { close_tab(mut s, c, k, mut fx) }
+            }
+            for k in 0..s.conns[c].tabs.len() { if s.conns[c].tabs[k].id == keep { update(mut s, .PickTab(k), mut fx) } }
+            if kept > 0 { s.toast("Kept the tabs with staged changes.", .Info) }
         }
         .NewQuery => { s.overlay = .None; new_query(mut s, "", "") }
         .OpenText(text) => { s.overlay = .None; new_query(mut s, text, "") }
@@ -216,7 +233,47 @@ priv fn update_tab(mut s: State, c: u64, t: u64, move m: Msg, mut fx: Vec<Fx>) {
             if s.conns[c].tabs[t].pages() is .Some(n) { if to >= n.to_i64() { return } }
             load(mut s, c, t, to.to_u64(), false, mut fx)
         }
+        .FilterOn(i) => if i < s.conns[c].tabs[t].grids[g].set.cols.len() {
+            let col = s.conns[c].tabs[t].grids[g].set.cols[i].name.clone()
+            s.conns[c].tabs[t].filters.push(Filter { col })
+            s.conns[c].tabs[t].show_filters = true
+            s.focus = .Some(.Filter(s.conns[c].tabs[t].filters.len() - 1))
+        }
+        .FilterValue(only) => {
+            let grid = s.conns[c].tabs[t].grids[g]
+            if !grid.active || grid.col >= grid.set.cols.len() || !(s.conns[c].tabs[t].kind is .Table) { return }
+            if s.conns[c].tabs[t].dirty() { s.toast("Commit or discard your changes first.", .Info); return }
+            let f = value_filter(grid.set.cols[grid.col].name, grid.value(grid.row, grid.col), only, engine)
+            s.conns[c].tabs[t].filters.push(move f)
+            s.conns[c].tabs[t].show_filters = true
+            load(mut s, c, t, 0, true, mut fx)
+        }
         .SortCol(i) => sort_by(mut s, c, t, i, mut fx)
+        .SortTo(i, desc) => if i < s.conns[c].tabs[t].grids[g].set.cols.len() {
+            let col = s.conns[c].tabs[t].grids[g].set.cols[i].name.clone()
+            sort_as(mut s, c, t, i, Sort { col, desc }, mut fx)
+        }
+        .Unsort => sort_as(mut s, c, t, 0, Sort {}, mut fx)
+        .FitCol(i) => if i < s.conns[c].tabs[t].grids[g].widths.len() { let w = s.conns[c].tabs[t].grids[g].fit_col(i); s.conns[c].tabs[t].grids[g].widths[i] = w }
+        .HeadMenu(x, at_x, at_y) => {
+            let grid = s.conns[c].tabs[t].grids[g]
+            if x < GUTTER_W { return }
+            if grid.col_at(x - GUTTER_W + grid.x) is .Some(i) { s.overlay = .Menu(Menu { what: .Head(i), x: at_x, y: at_y }) }
+        }
+        .FieldMenu(col, x, y) => {
+            let row = s.conns[c].tabs[t].grids[g].row
+            s.conns[c].tabs[t].grids[g].select(row, col, false)
+            s.conns[c].tabs[t].grids[g].reveal()
+            s.overlay = .Menu(Menu { what: .Rows, x, y })
+        }
+        .EditorMenu { line, col, x, y } => if s.conns[c].tabs[t].kind is .Query {
+            let at = s.conns[c].tabs[t].editor.offset_at(line, col)
+            let e = s.conns[c].tabs[t].editor
+            // A click inside the selection is about the selection. Anywhere else moves the caret.
+            if !e.has_selection() || at < e.from() || at > e.to() { s.conns[c].tabs[t].editor.move_to(at, false) }
+            s.hints = []
+            s.overlay = .Menu(Menu { what: .Sql, x, y })
+        }
         .AddRow => if unlocked(mut s, c, t) { let info = s.conns[c].tabs[t].info.clone(); s.conns[c].tabs[t].pane = .Rows; s.conns[c].tabs[t].grids[0].add_row(.None, info); s.focus = .Some(.Grid) }
         .CopyRow => if unlocked(mut s, c, t) && s.conns[c].tabs[t].grids[0].active {
             let info = s.conns[c].tabs[t].info.clone()
@@ -300,21 +357,46 @@ priv fn update_tab(mut s: State, c: u64, t: u64, move m: Msg, mut fx: Vec<Fx>) {
             fx.push(.Copy { text })
             s.toast("Copied as ${f.label()}", .Good)
         }
-        .CopyCell => if s.conns[c].tabs[t].grids[g].active {
+        .CopyCell => {
             let grid = s.conns[c].tabs[t].grids[g]
-            if grid.first_selected() == grid.last_selected() { fx.push(.Copy { text: grid.value(grid.row, grid.col) ?? "" }); s.toast("Copied", .Good) }
-            else {
-                // Tab-separated, which spreadsheets paste as cells.
-                let snap = with_edits(grid)
-                fx.push(.Copy { text: to_csv(snap, grid.selected_rows(), "\t", false) })
-                s.toast("Copied ${grid.selected_rows().len()} rows", .Good)
-            }
+            update_tab(mut s, c, t, if grid.first_selected() == grid.last_selected() { .CopyValues } else { .CopyRows }, mut fx)
+        }
+        .CopyValues => if s.conns[c].tabs[t].grids[g].active {
+            let grid = s.conns[c].tabs[t].grids[g]
+            copy_values(mut s, grid.selected_rows(), grid, grid.col, mut fx)
+        }
+        .CopyColumn(i) => {
+            let grid = s.conns[c].tabs[t].grids[g]
+            if i < grid.set.cols.len() { copy_values(mut s, [r for r in 0..grid.rows()], grid, i, mut fx) }
+        }
+        .CopyRows => if s.conns[c].tabs[t].grids[g].active {
+            // Tab-separated, which spreadsheets paste as cells.
+            let grid = s.conns[c].tabs[t].grids[g]
+            let rows = grid.selected_rows()
+            fx.push(.Copy { text: to_csv(with_edits(grid), rows, "\t", false) })
+            s.toast(if rows.len() == 1 { "Copied 1 row" } else { "Copied ${rows.len()} rows" }, .Good)
         }
         .PasteCell(v) => if s.conns[c].tabs[t].grids[g].active && unlocked(mut s, c, t) {
             let (row, col) = (s.conns[c].tabs[t].grids[0].row, s.conns[c].tabs[t].grids[0].col)
             s.conns[c].tabs[t].grids[0].set_value(row, col, .Some(v.clone()))
         }
         _ => {}
+    }
+}
+
+/// Copies one column of some rows, a value to a line.
+priv fn copy_values(mut s: State, rows: Vec<u64>, g: Grid, col: u64, mut fx: Vec<Fx>) {
+    fx.push(.Copy { text: std.text.join([g.value(r, col) ?? "" for r in rows], "\n") })
+    s.toast(if rows.len() == 1 { "Copied" } else { "Copied ${rows.len()} values" }, .Good)
+}
+
+/// A filter keeping only the rows with this value, or only the others.
+pub fn value_filter(col: str, value: Option<str>, only: bool, engine: Engine) -> Filter {
+    match value {
+        .None => Filter { col: col.clone(), op: if only { .Null } else { .NotNull } }
+        // An empty value would read as a filter that isn't filled in yet.
+        .Some(x) => if x.is_empty() { let c = quote_ident(col, engine); Filter { col: col.clone(), op: .Raw, value: if only { "$c = ''" } else { "$c <> '' OR $c IS NULL" } } }
+            else { Filter { col: col.clone(), op: if only { .Is } else { .IsNot }, value: x.clone() } }
     }
 }
 
@@ -557,14 +639,20 @@ priv fn sort_by(mut s: State, c: u64, t: u64, i: u64, mut fx: Vec<Fx>) {
     let at = s.conns[c].tabs[t].at
     if i >= s.conns[c].tabs[t].grids[at].set.cols.len() { return }
     let name = s.conns[c].tabs[t].grids[at].set.cols[i].name.clone()
-    if s.conns[c].tabs[t].dirty() { s.toast("Commit or discard your changes first.", .Info); return }
     let same = s.conns[c].tabs[t].sort.col == name
     let was = s.conns[c].tabs[t].sort.desc
     let table = s.conns[c].tabs[t].kind is .Table
     // Ascending, then descending, then (for tables) back to the natural order.
-    s.conns[c].tabs[t].sort = if !same { Sort { col: name } } else if !was { Sort { col: name, desc: true } } else if table { Sort {} } else { Sort { col: name } }
-    if table { load(mut s, c, t, 0, false, mut fx) }
-    else { let desc = s.conns[c].tabs[t].sort.desc; sort_rows(mut s.conns[c].tabs[t].grids[at], i, desc) }
+    sort_as(mut s, c, t, i, if !same { Sort { col: name } } else if !was { Sort { col: name, desc: true } } else if table { Sort {} } else { Sort { col: name } }, mut fx)
+}
+
+/// Sorts by column `i`: a table in the database, and a query's results right here.
+priv fn sort_as(mut s: State, c: u64, t: u64, i: u64, move by: Sort, mut fx: Vec<Fx>) {
+    if s.conns[c].tabs[t].dirty() { s.toast("Commit or discard your changes first.", .Info); return }
+    let desc = by.desc
+    s.conns[c].tabs[t].sort = move by
+    if s.conns[c].tabs[t].kind is .Table { load(mut s, c, t, 0, false, mut fx) }
+    else { let at = s.conns[c].tabs[t].at; sort_rows(mut s.conns[c].tabs[t].grids[at], i, desc) }
 }
 
 /// Sorts fetched rows in place, numbers by value, NULLs first.
@@ -700,7 +788,7 @@ priv fn on_grid(mut s: State, c: u64, t: u64, move ev: Gr, w: f32, h: f32, mut f
     match move ev {
         .Wheel { dx, dy } => { let g = s.conns[c].tabs[t].grids[at]; let (x, y) = (g.x + dx, g.y + dy); s.conns[c].tabs[t].grids[at].scroll_to(x, y) }
         .Down { x, y, clicks, mods } => {
-            s.pressed = clicks == 1 && !mods.ctrl && !mods.cmd
+            s.pressed = clicks == 1 && !mods.cmd
             if s.conns[c].tabs[t].grids[at].editing { finish_draft(mut s, c, t, 0, 0) }
             let g = s.conns[c].tabs[t].grids[at]
             let row = ((y + g.y) / ROW_H).to_u64()
@@ -710,12 +798,21 @@ priv fn on_grid(mut s: State, c: u64, t: u64, move ev: Gr, w: f32, h: f32, mut f
             let on_arrow = g.active && g.row == row && g.col == col && s.conns[c].tabs[t].is_reference(col) && x - GUTTER_W + g.x > g.col_x(col) + g.widths[col] - 24.0
             s.conns[c].tabs[t].grids[at].select(row, col, mods.shift)
             if on_arrow && clicks == 1 { follow(mut s, c, t, col, mut fx); return }
-            if mods.ctrl { s.overlay = .Menu(Menu { what: .Rows, x: -1.0, y: y }); return }
             if mods.cmd { follow(mut s, c, t, col, mut fx); return }
             if clicks == 2 {
                 if s.conns[c].tabs[t].kind is .Table && x >= GUTTER_W && s.conns[c].tabs[t].locked(s.conns[c].profile.read_only).is_empty() { begin_edit(mut s, c, t, .None) }
                 else { s.inspector = true }
             }
+        }
+        .Menu { x, y, at_x, at_y } => {
+            if s.conns[c].tabs[t].grids[at].editing { finish_draft(mut s, c, t, 0, 0) }
+            let g = s.conns[c].tabs[t].grids[at]
+            let row = ((y + g.y) / ROW_H).to_u64()
+            if row >= g.rows() { return }
+            let col = if x < GUTTER_W { g.col } else { g.col_at(x - GUTTER_W + g.x) ?? g.col }
+            // Rows that are already selected stay so, and the menu is about all of them.
+            if g.is_selected(row) { s.conns[c].tabs[t].grids[at].col = col } else { s.conns[c].tabs[t].grids[at].select(row, col, false) }
+            s.overlay = .Menu(Menu { what: .Rows, x: at_x, y: at_y })
         }
         .Drag { y } => {
             let g = s.conns[c].tabs[t].grids[at]

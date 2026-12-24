@@ -74,7 +74,7 @@ pub struct Form {
     pub note: str = ""
 }
 
-@derive(Copy, Eq) pub enum MenuOf { Schemas, FilterCol(u64), FilterOp(u64), Export, Profile(u64), Rows, Object(u64), Conn }
+@derive(Copy, Eq) pub enum MenuOf { Schemas, FilterCol(u64), FilterOp(u64), Export, Profile(u64), Rows, Head(u64), Object(u64), Conn, Tab(u64), Saved(u64), Past(u64), Sql }
 
 pub struct Menu { pub what: MenuOf, pub x: f32, pub y: f32 }
 
@@ -151,22 +151,24 @@ pub enum Gr {
     Wheel { dx: f32, dy: f32 }
     Key { key: ui.KeyIn, mods: ui.Mods }
     Text(str)
+    /// A right click, with where it was in the window as well.
+    Menu { x: f32, y: f32, at_x: f32, at_y: f32 }
 }
 
 pub enum Msg {
     Nop, Tick, Quit, FocusNow, Released
     Home, PickConn(u64), OpenProfile(str), NewProfile, EditProfile(str), CloneProfile(str), RemoveProfile(str), CloseConn, Reconnect, OpenFile
     Field(FormField, str), PickEngine(u64), PickColor(u64), FlipTls, FlipReadOnly, FlipCreate, FormBrowse, FormTest, FormSave(bool)
-    Dismiss, Yes, OpenMenu(Menu), PickMenu(u64)
+    Dismiss, Yes, OpenMenu(Menu), PickMenu(u64), HeadMenu(f32, f32, f32), FieldMenu(u64, f32, f32), ConnMenu(u64, f32, f32), EditorMenu { line: u64, col: u64, x: f32, y: f32 }
     PickSide(u64), Search(str), OpenObject(u64), PickSchema(str), Refresh, SideDrag(f32)
-    PickTab(u64), CloseTab(u64), NewQuery, StepTab(i64)
-    PickPane(u64), FlipFilters, AddFilter, DropFilter(u64), FilterCol(u64, str), FilterOp(u64, u64), FilterText(u64, str), ApplyFilters, ClearFilters
-    Page(i64), SortCol(u64), AddRow, CopyRow, DeleteRows, Commit, Discard
+    PickTab(u64), CloseTab(u64), CloseOthers(u64), NewQuery, StepTab(i64)
+    PickPane(u64), FlipFilters, AddFilter, DropFilter(u64), FilterCol(u64, str), FilterOp(u64, u64), FilterText(u64, str), ApplyFilters, ClearFilters, FilterOn(u64), FilterValue(bool)
+    Page(i64), SortCol(u64), SortTo(u64, bool), Unsort, FitCol(u64), AddRow, CopyRow, DeleteRows, Commit, Discard
     Grid(Gr, f32, f32), Head(f32, u32), HeadDrag(f32), HeadUp, Draft(str), DraftDone(i64, i64), DraftDrop, SetNull, EditCell, EditBig, SaveBig, Follow(u64), PickField(u64)
     Editor(Ed, f32, f32), PickHint(u64), Run(bool), RunStatement, Stop, Format, SaveQuery, SaveAsText(str), SaveAsDone, SplitDrag(f32), PickResult(u64)
     OpenText(str), OpenSaved(u64), ForgetSaved(str), ClearHistory
     FlipInspector, FlipTheme, Palette, PaletteText(str), PaletteMove(i64), PaletteGo(Option<u64>), Shortcuts
-    Export(Format), CopyAs(Format), CopyCell, CopyText(str), PasteCell(str)
+    Export(Format), CopyAs(Format), CopyCell, CopyValues, CopyRows, CopyColumn(u64), CopyText(str), PasteCell(str)
 }
 
 /// Work the window loop does on the state's behalf.
@@ -247,6 +249,9 @@ pub struct Entry {
     pub split: bool = false
 }
 
+/// The editor message for ⌘ and a letter.
+priv fn press_cmd(ch: u32) -> Msg { .Editor(.Key { key: .Char { ch }, mods: ui.Mods { cmd: true } }, 0.0, 0.0) }
+
 /// What the open menu offers.
 pub fn State.menu_entries(s: State, what: MenuOf) -> Vec<Entry> {
     let out: Vec<Entry> = []
@@ -281,14 +286,77 @@ pub fn State.menu_entries(s: State, what: MenuOf) -> Vec<Entry> {
             let .Some((c, t)) = s.here() else { return out }
             let locked = !s.conns[c].tabs[t].locked(s.conns[c].profile.read_only).is_empty()
             let g = s.conns[c].tabs[t].grids[s.conns[c].tabs[t].at]
-            out.push(Entry { label: "Copy value", note: "⌘C", icon: "doc.on.doc", msg: .CopyCell })
-            for f in [Format.Csv, Format.Json, Format.Sql, Format.Markdown] { out.push(Entry { label: "Copy rows as ${f.label()}", icon: "doc.on.doc", msg: .CopyAs(f), split: f is .Csv }) }
-            if !locked {
-                out.push(Entry { label: "Edit value…", note: "⇧↩", icon: "pencil", msg: .EditBig, split: true })
-                out.push(Entry { label: "Set to NULL", note: "⌥⌫", icon: "circle.slash", msg: .SetNull })
-                out.push(Entry { label: "Duplicate row", note: "⌘D", icon: "plus.square.on.square", msg: .CopyRow })
-                out.push(Entry { label: if g.is_deleted(g.row) { "Keep rows" } else { "Delete rows" }, note: "⌫", icon: "trash", msg: .DeleteRows, danger: !g.is_deleted(g.row) })
+            let n = g.selected_rows().len()
+            if n == 0 || g.col >= g.set.cols.len() { return out }
+            let one = n == 1
+            // ⌘C copies the value of a single row, and whole rows otherwise.
+            out.push(Entry { label: if one { "Copy value" } else { "Copy $n values" }, note: if one { "⌘C" } else { "" }, icon: "doc.on.doc", msg: .CopyValues })
+            out.push(Entry { label: if one { "Copy row" } else { "Copy $n rows" }, note: if one { "" } else { "⌘C" }, icon: "tablecells", msg: .CopyRows })
+            for f in [Format.Json, Format.Csv, Format.Sql, Format.Markdown] { out.push(Entry { label: "Copy as ${f.label()}", icon: "doc.on.doc", msg: .CopyAs(f), split: f is .Json }) }
+            if one && s.conns[c].tabs[t].kind is .Table {
+                if !(g.set.cols[g.col].kind is .Blob) {
+                    out.push(Entry { label: "Show only this value", icon: "line.3.horizontal.decrease", msg: .FilterValue(true), split: true })
+                    out.push(Entry { label: "Hide this value", icon: "eye.slash", msg: .FilterValue(false) })
+                }
+                if s.conns[c].tabs[t].is_reference(g.col) && g.value(g.row, g.col) is .Some(_) { out.push(Entry { label: "Open referenced row", icon: "arrow.up.right.square", msg: .Follow(g.col) }) }
             }
+            if !locked {
+                let gone = g.is_deleted(g.row)
+                if one { out.push(Entry { label: "Edit value…", note: "⇧↩", icon: "pencil", msg: .EditBig, split: true }) }
+                out.push(Entry { label: "Set to NULL", note: "⌥⌫", icon: "circle.slash", msg: .SetNull, split: !one })
+                if one { out.push(Entry { label: "Duplicate row", note: "⌘D", icon: "plus.square.on.square", msg: .CopyRow }) }
+                out.push(Entry { label: "${if gone { "Keep" } else { "Delete" }} ${if one { "row" } else { "$n rows" }}", note: "⌫", icon: "trash", msg: .DeleteRows, danger: !gone })
+            }
+        }
+        .Head(i) => {
+            let .Some((c, t)) = s.here() else { return out }
+            let tab = s.conns[c].tabs[t]
+            let g = tab.grids[tab.at]
+            if i >= g.set.cols.len() { return out }
+            let name = g.set.cols[i].name.clone()
+            let on = tab.sort.col == name && !name.is_empty()
+            out.push(Entry { label: "Sort ascending", icon: "arrow.up", msg: .SortTo(i, false), checked: on && !tab.sort.desc })
+            out.push(Entry { label: "Sort descending", icon: "arrow.down", msg: .SortTo(i, true), checked: on && tab.sort.desc })
+            if tab.kind is .Table {
+                if on { out.push(Entry { label: "Clear sorting", icon: "xmark", msg: .Unsort }) }
+                out.push(Entry { label: "Filter this column…", icon: "line.3.horizontal.decrease", msg: .FilterOn(i) })
+            }
+            out.push(Entry { label: "Copy column name", icon: "doc.on.doc", msg: .CopyText(name.clone()), split: true })
+            out.push(Entry { label: "Copy column values", icon: "doc.on.doc", msg: .CopyColumn(i) })
+            out.push(Entry { label: "Fit width", icon: "arrow.left.and.right", msg: .FitCol(i), split: true })
+        }
+        .Tab(i) => {
+            let .Some(c) = s.cur else { return out }
+            if i >= s.conns[c].tabs.len() { return out }
+            let tab = s.conns[c].tabs[i]
+            if tab.kind is .Table { out.push(Entry { label: "Copy table name", icon: "doc.on.doc", msg: .CopyText(tab.table.clone()) }) }
+            else { out.push(Entry { label: "Copy SQL", icon: "doc.on.doc", msg: .CopyText(tab.editor.text.clone()) }) }
+            out.push(Entry { label: "Close tab", icon: "xmark", msg: .CloseTab(i), split: true })
+            if s.conns[c].tabs.len() > 1 { out.push(Entry { label: "Close other tabs", icon: "xmark.square", msg: .CloseOthers(i) }) }
+        }
+        .Saved(i) => {
+            if i >= s.saved.queries.len() { return out }
+            let q = s.saved.queries[i]
+            out.push(Entry { label: "Open", icon: "terminal", msg: .OpenSaved(i) })
+            out.push(Entry { label: "Copy SQL", icon: "doc.on.doc", msg: .CopyText(q.sql.clone()) })
+            out.push(Entry { label: "Delete…", icon: "trash", msg: .ForgetSaved(q.name.clone()), danger: true, split: true })
+        }
+        .Past(i) => {
+            if i >= s.saved.history.len() { return out }
+            let sql = s.saved.history[i].sql.clone()
+            out.push(Entry { label: "Open in a new tab", icon: "terminal", msg: .OpenText(sql.clone()) })
+            out.push(Entry { label: "Copy SQL", icon: "doc.on.doc", msg: .CopyText(move sql) })
+        }
+        .Sql => {
+            let .Some((c, t)) = s.here() else { return out }
+            let some = s.conns[c].tabs[t].editor.has_selection()
+            // With nothing selected, cut and copy take the whole line.
+            out.push(Entry { label: if some { "Cut" } else { "Cut line" }, note: "⌘X", icon: "scissors", msg: press_cmd('x') })
+            out.push(Entry { label: if some { "Copy" } else { "Copy line" }, note: "⌘C", icon: "doc.on.doc", msg: press_cmd('c') })
+            out.push(Entry { label: "Paste", note: "⌘V", icon: "doc.on.clipboard", msg: press_cmd('v') })
+            out.push(Entry { label: "Select all", note: "⌘A", icon: "selection.pin.in.out", msg: press_cmd('a') })
+            out.push(Entry { label: if some { "Run selection" } else { "Run statement" }, note: "⌘↩", icon: "play", msg: .Run(false), split: true })
+            out.push(Entry { label: "Format", icon: "text.alignleft", msg: .Format })
         }
         .Object(i) => {
             let .Some(c) = s.cur else { return out }

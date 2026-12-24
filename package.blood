@@ -15,9 +15,14 @@ Package {
     grants: [
         Grant { via: ["pg", "tls.io"], caps: [.Fs, .Net] }
     ]
-    // The system SQLite, plus memcpy to copy its column buffers.
+    // The system SQLite, plus memcpy to copy its column buffers, and right clicks from AppKit.
     ffi: Ffi {
-        symbols: ["sqlite3_*", "memcpy"]
+        symbols: ["sqlite3_*", "memcpy", "vein_*"]
         common: Link { libs: ["sqlite3"] }
+        macos: Link {
+            c_sources: ["native/right_click_mac.m"]
+            c_flags: ["-std=c23", "-fobjc-arc", "-Wall", "-Wextra"]
+            frameworks: ["AppKit"]
+        }
     }
 }

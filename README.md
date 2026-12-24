@@ -24,6 +24,7 @@ Running `blood` yourself? Set `DEVELOPER_DIR=/Library/Developer/CommandLineTools
 - **SQL**: highlighting, autocomplete from your schema and aliases, formatting, run one statement or all, several results per run, stop, saved queries and history. A `DELETE` or `UPDATE` without `WHERE`, among others, asks first.
 - **Getting around**: ⌘K finds any table, query or action. ⌘/ lists the shortcuts.
 - **Export and copy**: CSV, JSON, SQL `INSERT` and Markdown.
+- **Right-click menus**: copy, filter, sort and edit from rows, columns, tabs, tables, queries and the SQL editor.
 - **AI clients**: an MCP server that lists connections, describes tables and runs read-only queries.
 - Light and dark themes.
 
@@ -55,7 +56,6 @@ For Claude Desktop, Cursor and most other clients, add this to their MCP setting
 - MySQL connections are not encrypted. Use them locally, or through an SSH tunnel.
 - PostgreSQL TLS uses Blood's own TLS 1.3 code, which has not been audited.
 - IPv4 only.
-- Blood's UI library doesn't deliver right clicks: use ⌃-click or the ••• buttons.
 - A query shows its first 5,000 rows.
 
 ## Tests

@@ -65,7 +65,9 @@ pub fn editor_view(e: Editor, sql: Option<Engine>, pressed: bool, w: f32, h: f32
         v.on_input { move ev =>
             let row = clamp((ev.y - TOP_PAD + e.scroll_y) / LINE_H, 0.0, 1.0e7).to_u64()
             let cell = clamp((ev.x - GUT) / adv + 0.5, 0.0, 1.0e6).to_u64() + shift
-            match ev.kind {
+            // The larger value editor is a dialog, which a menu would replace.
+            if asks_menu(ev) { if sql is .Some(_) { .Send(.EditorMenu { line: row, col: cell, x: ev.rect.x + ev.x, y: ev.rect.y + ev.y }) } else { .Pass } }
+            else { match ev.kind {
                 .Down { clicks, .. } => .Send(.Editor(.Down { line: row, col: cell, clicks, shift: ev.mods.shift }, ev.rect.w, ev.rect.h))
                 .Move => if pressed { .Send(.Editor(.Drag { line: row, col: cell }, ev.rect.w, ev.rect.h)) } else { .Pass }
                 .Up { .. } | .Cancel => .Send(.Released)
@@ -75,7 +77,7 @@ pub fn editor_view(e: Editor, sql: Option<Engine>, pressed: bool, w: f32, h: f32
                 .Focus => .Send(.Editor(.Focus(true), ev.rect.w, ev.rect.h))
                 .Blur => .Send(.Editor(.Focus(false), ev.rect.w, ev.rect.h))
                 _ => .Pass
-            }
+            } }
         }
         // The caret, drawn last so nothing covers it.
         if line >= top && line < until && col >= shift {

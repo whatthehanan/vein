@@ -58,3 +58,101 @@ test "scrolling over a menu or dialog never moves the rows behind it" {
         assert s.conns[0].tabs[0].grids[0].y == before
     }
 }
+
+/// A right click, as the window delivers it.
+priv fn right_tap(mut w: ui.Scene<Msg>, mut s: State, mut sh: ui.Window, x: f32, y: f32) needs { ui.WindowHost } {
+    w.input_with(mut s, .Move { x, y }, draw, hear)
+    for kind in [ui.engine.EV_DOWN, ui.engine.EV_UP] {
+        let ev = ui.engine.HostEvent { kind, mods: 1u32 << ui.engine.BUTTON_SHIFT, a: (x * 16.0).to_i32(), b: (y * 16.0).to_i32(), t_ns: 0 }
+        let _ = sh.route_event_with(ev, mut w, mut s, draw, hear)
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    }
+}
+
+priv fn menu_of(s: State) -> Option<MenuOf> { match s.overlay { .Menu(m) => .Some(m.what), _ => .None } }
+
+test "a right click opens the menu for what is under it, and a left click still does its own thing" {
+    provide { ui.WindowHost } {
+        let s = opened()
+        s.conns[0].catalog.objects = [Object { name: "people" }, Object { name: "pets" }]
+        s.conns[0].tabs.push(Tab { id: 2, title: "Query 1", editor: Editor.of("select 1") })
+        s.saved.profiles = [Profile { id: "a", name: "Demo" }]
+        let w = ui.Scene.open_in<Msg>(1, 8192, 1240.0, 780.0)
+        let sh = ui.Window.headless(.Dark)
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        // Row 2 of the grid, then its header, the second tab, a table in the sidebar and the connection.
+        for at in [(420.0f32, 180.0f32, MenuOf.Rows), (420.0, 105.0, .Head(1)), (520.0, 30.0, .Tab(1)), (150.0, 157.0, .Object(0)), (28.0, 115.0, .Conn)] {
+            right_tap(mut w, mut s, mut sh, at.0, at.1)
+            assert menu_of(s) == .Some(at.2)
+            // The menu opens where the click was.
+            let here = match s.overlay { .Menu(m) => m.x > at.0 - 1.0 && m.x < at.0 + 1.0 && m.y > at.1 - 1.0 && m.y < at.1 + 1.0, _ => false }
+            assert here
+            right_tap(mut w, mut s, mut sh, 1100.0, 700.0)
+            assert s.overlay is .None
+        }
+        assert s.conns[0].active == 0 && s.conns[0].tabs[0].sort.col.is_empty()
+        assert s.conns[0].tabs[0].grids[0].row == 2 && s.conns[0].tabs[0].grids[0].col == 1
+        tap(mut w, mut s, 520.0, 30.0)
+        assert s.conns[0].active == 1
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        right_tap(mut w, mut s, mut sh, 600.0, 300.0)
+        assert menu_of(s) == .Some(.Sql)
+    }
+}
+
+/// Picks an entry of the open menu by name, and answers what it copied.
+priv fn choose(mut s: State, label: str) -> str {
+    let .Menu(m) = s.overlay else { return "no menu" }
+    let list = s.menu_entries(m.what)
+    for i in 0..list.len() {
+        if list[i].label != label { continue }
+        let fx: Vec<Fx> = []
+        update(mut s, .PickMenu(i), mut fx)
+        for f in fx { if f is .Copy { text } { return text.clone() } }
+        return ""
+    }
+    "no entry"
+}
+
+priv fn row_menu(mut s: State, row: u64) {
+    let fx: Vec<Fx> = []
+    update(mut s, .Grid(.Menu { x: GUTTER_W + 80.0, y: row.to_f32() * ROW_H + 5.0, at_x: 400.0, at_y: 200.0 }, 900.0, 600.0), mut fx)
+}
+
+test "the row menu copies the value or the row, and keeps a selection it is opened on" {
+    let s = opened()
+    row_menu(mut s, 3)
+    assert choose(mut s, "Copy value") == "name 3"
+    row_menu(mut s, 3)
+    assert choose(mut s, "Copy row") == "3\tname 3\n"
+    row_menu(mut s, 3)
+    assert choose(mut s, "Copy as JSON") == "[\n  {\"id\": 3, \"name\": \"name 3\"}\n]\n"
+    row_menu(mut s, 3)
+    assert choose(mut s, "Copy as CSV") == "id,name\n3,name 3\n"
+    s.conns[0].tabs[0].grids[0].select(5, 0, true)
+    row_menu(mut s, 4)
+    assert choose(mut s, "Copy 3 values") == "name 3\nname 4\nname 5"
+    row_menu(mut s, 4)
+    assert choose(mut s, "Copy 3 rows") == "3\tname 3\n4\tname 4\n5\tname 5\n"
+    // Outside the selection, the menu is about the row under the pointer.
+    row_menu(mut s, 9)
+    assert choose(mut s, "Copy row") == "9\tname 9\n"
+}
+
+test "filtering by a value tells NULL and empty text apart" {
+    let f = value_filter("a", .None, true, .Sqlite)
+    assert f.sql(.Text, .Sqlite) == "\"a\" IS NULL"
+    let g = value_filter("a", .Some(""), true, .Sqlite)
+    assert g.sql(.Text, .Sqlite) == "(\"a\" = '')"
+    let h = value_filter("a", .Some("x"), false, .Sqlite)
+    assert h.sql(.Text, .Sqlite) == "(\"a\" <> 'x' OR \"a\" IS NULL)"
+}
+
+test "closing the other tabs keeps those with staged changes" {
+    let s = opened()
+    for i in 2..5u64 { s.conns[0].tabs.push(Tab { id: i, title: "Query $i" }) }
+    s.conns[0].tabs[0].grids[0].set_value(0, 1, .Some("new"))
+    let fx: Vec<Fx> = []
+    update(mut s, .CloseOthers(2), mut fx)
+    assert s.conns[0].tabs.len() == 2 && s.conns[0].tabs[0].id == 1 && s.conns[0].tabs[1].id == 3 && s.conns[0].active == 1
+}

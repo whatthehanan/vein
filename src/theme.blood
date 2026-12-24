@@ -198,6 +198,16 @@ pub fn input(mut v: ui.View<Msg>, key: str, label: str, value: str, hint: str, m
     }
 }
 
+/// True for a right click, or a control-click, which Mac users expect to do the same.
+pub fn asks_menu(e: ui.InputEvent) -> bool {
+    match e.kind { .Down { button, .. } => button is .Right || (button is .Left && e.mods.ctrl), _ => false }
+}
+
+/// Opens a menu where the node just closed is right-clicked. Every other event goes on as usual.
+pub fn on_menu(mut v: ui.View<Msg>, what: MenuOf) {
+    v.on_input { move e => if asks_menu(e) { .Send(.OpenMenu(Menu { what, x: e.rect.x + e.x, y: e.rect.y + e.y })) } else { .Pass } }
+}
+
 /// A small rounded label.
 pub fn chip(mut v: ui.View<Msg>, key: str, text: str, color: ui.Color) {
     let st = v.style(ui.Style { bg: .Some(color.with_alpha(0.15)), radius: 4.0, pad: ui.Insets.xy(6.0, 2.0) })

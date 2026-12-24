@@ -115,16 +115,14 @@ priv fn menu(s: State, m: Menu, w: f32, h: f32, p: Pal, mut v: ui.View<Msg>) {
     let splits = 0u64
     for e in list { if e.split { splits += 1 } }
     let tall = clamp(list.len().to_f32() * 28.0 + splits.to_f32() * 9.0 + 12.0, 40.0, clamp(h - 60.0, 80.0, 420.0))
-    // A row menu opens where the click was, which the grid knows only relative to itself.
-    let x = if m.x < 0.0 { RAIL_W + s.sidebar_w + 90.0 } else { m.x }
-    let y = if m.x < 0.0 { m.y + TOP_H + BAR_H + HEAD_H } else { m.y }
     let layer = v.style(ui.Style { overlay: true, blocks_input: true })
     let card = v.style(floating(p, 13.0, false))
     v.stack("menu", ui.Box { h: .Fill, style: layer }) { mut v =>
         v.rect("back", ui.Box { h: .Fill })
         v.on_click(.Dismiss)
+        v.on_input { move e => if asks_menu(e) { .Send(.Dismiss) } else { .Pass } }
         v.decorative()
-        at(mut v, "place", clamp(x, 8.0, w - wide - 8.0), clamp(y, 8.0, h - tall - 8.0)) { mut v => menu_card(list, wide, tall, card, p, mut v) }
+        at(mut v, "place", clamp(m.x, 8.0, w - wide - 8.0), clamp(m.y, 8.0, h - tall - 8.0)) { mut v => menu_card(list, wide, tall, card, p, mut v) }
     }
 }
 
@@ -163,7 +161,7 @@ priv fn hints(s: State, w: f32, h: f32, p: Pal, mut v: ui.View<Msg>) {
 priv fn keys_help(w: f32, p: Pal, mut v: ui.View<Msg>) {
     let rows: Vec<(str, str)> = [
         ("Search everything", "⌘K"), ("New query", "⌘T"), ("Run statement", "⌘↩"), ("Run all", "⇧⌘↩"), ("Stop", "⌘."), ("Close tab", "⌘W"), ("Next or previous tab", "⇧⌘]  ⇧⌘["), ("Go to tab 1–9", "⌘1 … ⌘9"), ("Refresh", "⌘R"), ("New connection", "⌘N"), ("Open SQLite file", "⌘O")
-        ("Filter rows", "⌘F"), ("Edit cell", "↩ or type"), ("Edit in a larger box", "⇧↩"), ("Set to NULL", "⌥⌫"), ("Delete rows", "⌫"), ("Duplicate row", "⌘D"), ("Commit changes or save query", "⌘S"), ("Row details", "Space or ⌘I"), ("Open the referenced row", "⌘ click"), ("Row menu", "⌃ click"), ("Comment lines", "⌘/")
+        ("Filter rows", "⌘F"), ("Edit cell", "↩ or type"), ("Edit in a larger box", "⇧↩"), ("Set to NULL", "⌥⌫"), ("Delete rows", "⌫"), ("Duplicate row", "⌘D"), ("Commit changes or save query", "⌘S"), ("Row details", "Space or ⌘I"), ("Open the referenced row", "⌘ click"), ("Menu for what you click", "Right-click"), ("Comment lines", "⌘/")
     ]
     sheet(mut v, 660.0, w, p) { mut v => key_card(rows, p, mut v) }
 }

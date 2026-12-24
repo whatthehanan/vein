@@ -98,6 +98,7 @@ priv fn rail(s: State, p: Pal, mut v: ui.View<Msg>) {
                         v.describe(0u8, c.profile.name)
                         txt(mut v, "t", initials(c.profile.name), 13.0, ui.FACE_SEMIBOLD, if on || p.dark { rgb(0xFFFFFFu32) } else { p.text })
                     }
+                    v.on_input { move e => if asks_menu(e) { .Send(.ConnMenu(i, e.rect.x + e.x, e.rect.y + e.y)) } else { .Pass } }
                 }
                 // A dot for a connection that is busy or down.
                 let busy = c.queued > 0
@@ -230,8 +231,7 @@ priv fn object_list(s: State, c: u64, p: Pal, mut v: ui.View<Msg>) {
             sym(mut v, "i", if view { "eye" } else { "tablecells" }, 11.5, if here { p.accent } else { p.faint })
             line(mut v, "t", o.name, 13.0, ui.FACE_REGULAR, p.text)
         }
-        // Control-click opens the same menu a right-click would.
-        v.on_input { move e => match e.kind { .Down { .. } => if e.mods.ctrl { .Send(.OpenMenu(Menu { what: .Object(i), x: e.x, y: e.y })) } else { .Send(.OpenObject(i)) }, _ => .Pass } }
+        v.on_input { move e => match e.kind { .Down { .. } => if asks_menu(e) { .Send(.OpenMenu(Menu { what: .Object(i), x: e.rect.x + e.x, y: e.rect.y + e.y })) } else { .Send(.OpenObject(i)) }, _ => .Pass } }
     }
     if all.len() > LIST_MAX { note(mut v, "more", "${grouped(all.len() - LIST_MAX)} more. Search to find them.", p) }
 }
@@ -250,6 +250,7 @@ priv fn saved_list(s: State, p: Pal, mut v: ui.View<Msg>) {
             }
             icon_btn(mut v, "x", "xmark", "", false, true, p, .ForgetSaved(q.name.clone()))
         }
+        on_menu(mut v, .Saved(i))
     }
 }
 
@@ -270,6 +271,7 @@ priv fn history_list(s: State, c: u64, p: Pal, mut v: ui.View<Msg>) {
                 line(mut v, "w", "${ago(s.epoch - q.at)} · ${q.ms} ms", 10.5, ui.FACE_REGULAR, p.faint)
             }
         }
+        on_menu(mut v, .Past(i))
     }
     if n == 0 { note(mut v, "none", "Queries you run on this connection show up here.", p); return }
     v.row("clear", ui.Box { justify: .Center, pad: ui.Insets.xy(0.0, 8.0) }) { mut v => btn(mut v, "b", "Clear all history", .Quiet, p, .ClearHistory) }
@@ -307,6 +309,7 @@ priv fn tab_strip(s: State, c: u64, w: f32, p: Pal, mut v: ui.View<Msg>) {
                     sym(mut v, "i", "xmark", 8.5, p.faint)
                 }
             }
+            on_menu(mut v, .Tab(i))
         }
         v.row("new", ui.Box { w: .Hug, h: .Fixed(TOP_H - 8.0), align: .Center }) { mut v => icon_btn(mut v, "b", "plus", "New query  ⌘T", false, false, p, .NewQuery) }
         v.space()
@@ -395,6 +398,7 @@ priv fn inspector(s: State, c: u64, h: f32, p: Pal, mut v: ui.View<Msg>) {
                         v.text_box("t", if shown.is_empty() { " " } else if long { "${slice_text(shown, 0, at_col_any(shown, 1500))}…" } else { shown }, .Fill, .Hug, vt)
                     }
                 }
+                v.on_input { move e => if asks_menu(e) { .Send(.FieldMenu(i, e.rect.x + e.x, e.rect.y + e.y)) } else { .Pass } }
             }
         }
     }
@@ -442,6 +446,7 @@ priv fn home(s: State, h: f32, p: Pal, mut v: ui.View<Msg>) {
                             txt(mut v, "e", q.engine.label(), 12.0, ui.FACE_REGULAR, p.faint)
                             menu_btn(mut v, "more", "ellipsis", "More", .Profile(i), p)
                         }
+                        on_menu(mut v, .Profile(i))
                     }
                 }
             }
