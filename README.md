@@ -22,9 +22,15 @@ Vein is young, and so is the language it is written in. Keep backups, and turn o
 
 You need macOS 15 or later on Apple silicon.
 
-1. Download the zip from the [latest release](https://github.com/whatthehanan/vein/releases/latest) and unzip it.
-2. Move `Vein.app` to your Applications folder and open it.
-3. macOS blocks it the first time, because the app isn't notarized by Apple. Go to System Settings → Privacy & Security and choose **Open Anyway**.
+With [Homebrew](https://brew.sh):
+
+```bash
+brew install --cask whatthehanan/tap/vein
+```
+
+Or download the zip from the [latest release](https://github.com/whatthehanan/vein/releases/latest), unzip it and move `Vein.app` to your Applications folder.
+
+Either way, macOS blocks Vein the first time you open it, because the app isn't notarized by Apple. Go to System Settings → Privacy & Security and choose **Open Anyway**.
 
 You can also [build it yourself](#build-from-source).
 
