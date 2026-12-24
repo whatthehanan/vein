@@ -1,10 +1,117 @@
 # Vein
 
-A native macOS database client written in [Blood](https://blood-lang.org), for SQLite, MySQL and PostgreSQL. It is also an [MCP server](#mcp), so Claude and other AI clients can explore your databases, read-only.
+A small, native database client for the Mac. Browse and edit tables, write SQL, and let AI clients such as Claude explore your data without being able to change it.
 
-## Build and run
+Vein works with SQLite, MySQL, MariaDB and PostgreSQL. It is written in [Blood](https://blood-lang.org) and draws its own native window, with no Electron or web view.
 
-Needs Blood 0.0.20 and the Xcode Command Line Tools.
+![The orders table in Vein, with one edited cell and one row marked for deletion, waiting to be committed](docs/images/editing.png)
+
+[Install](#install) · [Features](#features) · [AI clients](#use-it-from-an-ai-client) · [Limits](#limits) · [Contributing](CONTRIBUTING.md)
+
+## Status
+
+Vein is young, and so is the language it is written in. Keep backups, and turn on **Read-only** for connections you can't afford to change by accident.
+
+| Database | State |
+| --- | --- |
+| SQLite | Tested on every run of the test suite |
+| MySQL, MariaDB | Tested against MySQL 8.4 and MariaDB 11.7 |
+| PostgreSQL | Written, but **not yet tried against a real server** |
+
+## Install
+
+You need macOS 15 or later on Apple silicon.
+
+1. Download the zip from the [latest release](https://github.com/whatthehanan/vein/releases/latest) and unzip it.
+2. Move `Vein.app` to your Applications folder and open it.
+3. macOS blocks it the first time, because the app isn't notarized by Apple. Go to System Settings → Privacy & Security and choose **Open Anyway**.
+
+You can also [build it yourself](#build-from-source).
+
+Then press ⌘O to open a SQLite file, or ⌘N to connect to a server.
+
+## Features
+
+### Browse and edit
+
+- Page, sort and filter tables. Click with ⌘ on a foreign key to open the row it points at.
+- See a table's columns, indexes and `CREATE` statement.
+- Edits, new rows and deletions are staged and shown in color until you commit. They are applied in one transaction, so if one fails, none are kept.
+- Right-click rows, columns, tabs and tables for what you can do with them.
+- Copy or export as CSV, JSON, SQL `INSERT` or Markdown.
+
+### Write SQL
+
+![A query in Vein's SQL editor, with its results below](docs/images/query.png)
+
+- Highlighting, formatting, and autocomplete that knows your tables, columns and aliases.
+- Run one statement, a selection or everything. Each statement gets its own result.
+- Stop a slow query without freezing the window.
+- Vein asks before it runs a `DROP`, a `TRUNCATE`, or a `DELETE` or `UPDATE` without `WHERE`.
+- Saved queries, and a history of what you ran.
+
+### Connections
+
+- Up to eight open at once, each with its own tabs and color.
+- Passwords are stored in the macOS Keychain.
+- A read-only switch for each connection.
+
+### Shortcuts
+
+| Keys | Action |
+| --- | --- |
+| ⌘K | Find any table, query or action |
+| ⌘T | New query |
+| ⌘↩ | Run the statement at the cursor |
+| ⇧⌘↩ | Run everything |
+| ⌘. | Stop |
+| ⌘F | Filter rows |
+| ⌘S | Commit staged changes, or save the query |
+
+⌘/ shows the full list, except in the SQL editor, where it comments out lines.
+
+## Use it from an AI client
+
+Vein is also a local [MCP](https://modelcontextprotocol.io) server. An AI client can list your connections, look up tables and run read-only queries. To add it to Claude Code:
+
+```bash
+claude mcp add --scope user vein -- /Applications/Vein.app/Contents/MacOS/vein mcp
+```
+
+Before you do, know that the client can read **every** connection saved in Vein, and that query results are sent to it. Passwords are not.
+
+[Using Vein from an AI client](docs/mcp.md) covers other clients, the tools, and exactly what read-only does and doesn't stop.
+
+## Limits
+
+- MySQL and MariaDB connections are not encrypted. Use them on your own machine or through an SSH tunnel.
+- PostgreSQL connections are only encrypted if you turn on **Require TLS**. The TLS code comes from Blood and has not been audited.
+- IPv4 only.
+- Only tables with a primary key can be edited.
+- A query shows its first 5,000 rows.
+- Text boxes and the Structure and DDL views have no right-click menu yet.
+
+## Build from source
+
+You need the Xcode Command Line Tools (`xcode-select --install`) and Blood 0.0.20. To install Blood:
+
+```bash
+curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+```
+
+```bash
+sh install.sh --version 0.0.20
+```
+
+Then build and open Vein:
+
+```bash
+git clone https://github.com/whatthehanan/vein.git
+```
+
+```bash
+cd vein
+```
 
 ```bash
 scripts/build.sh
@@ -14,64 +121,18 @@ scripts/build.sh
 open build/Vein.app
 ```
 
-Running `blood` yourself? Set `DEVELOPER_DIR=/Library/Developer/CommandLineTools` first, or linking can fail with a newer Xcode SDK.
+macOS may ask again about your saved passwords after each build, because the app isn't signed with a developer certificate.
 
-## What it does
+## Your data
 
-- **Connections**: up to 8 open at once, each on its own thread with its own tabs. Colors, a read-only switch and a connection test. Passwords live in the macOS Keychain.
-- **Tables**: paging, sorting, stackable filters, resizable columns, structure and DDL views, row details, and links to the row a foreign key points at.
-- **Editing**: edits, new rows and deletions are staged and shown in color, then committed together. If one fails, none are applied. Only tables with a primary key can be edited.
-- **SQL**: highlighting, autocomplete from your schema and aliases, formatting, run one statement or all, several results per run, stop, saved queries and history. A `DELETE` or `UPDATE` without `WHERE`, among others, asks first.
-- **Getting around**: ⌘K finds any table, query or action. ⌘/ lists the shortcuts.
-- **Export and copy**: CSV, JSON, SQL `INSERT` and Markdown.
-- **Right-click menus**: copy, filter, sort and edit from rows, columns, tabs, tables, queries and the SQL editor.
-- **AI clients**: an MCP server that lists connections, describes tables and runs read-only queries.
-- Light and dark themes.
+Vein keeps its connections, saved queries, theme and last 500 queries in `~/Library/Application Support/Vein/vein.json`. That file is plain text, so any secret you type into a query ends up in it. Passwords for connections go to the Keychain instead.
 
-## MCP
+Vein only connects to the databases you add. It has no telemetry and doesn't check for updates.
 
-Save a connection in Vein, copy `build/Vein.app` to `/Applications`, then add it to Claude Code:
+## Contributing
 
-```bash
-claude mcp add --scope user vein -- /Applications/Vein.app/Contents/MacOS/vein mcp
-```
+Bug reports and pull requests are welcome. Trying Vein against a real PostgreSQL server would help most. [CONTRIBUTING.md](CONTRIBUTING.md) explains the code and the tests, and [SECURITY.md](SECURITY.md) how to report a vulnerability.
 
-For Claude Desktop, Cursor and most other clients, add this to their MCP settings:
+## License
 
-```json
-{ "mcpServers": { "vein": { "command": "/Applications/Vein.app/Contents/MacOS/vein", "args": ["mcp"] } } }
-```
-
-- **Four tools**: `list_connections`, `list_tables`, `describe_table` and `run_query`.
-- **Always read-only**, even for connections you can edit in the app.
-- **No window needed**: the client starts Vein in the background.
-- **Bounded**: up to 1,000 rows a query, stopped after 30 seconds or when the client cancels.
-- **Passwords stay in the Keychain**. Every saved connection is available, though, and query results go to the AI client.
-
-[docs/mcp.md](docs/mcp.md) has the steps for each client, the tools' arguments, what read-only covers, and troubleshooting.
-
-## Limits
-
-- PostgreSQL support has not been tested against a real server yet.
-- MySQL connections are not encrypted. Use them locally, or through an SSH tunnel.
-- PostgreSQL TLS uses Blood's own TLS 1.3 code, which has not been audited.
-- IPv4 only.
-- A query shows its first 5,000 rows.
-
-## Tests
-
-```bash
-DEVELOPER_DIR=/Library/Developer/CommandLineTools blood test src/*_tests.blood
-```
-
-SQLite tests always run. The server tests create and drop tables named `vein_*`, and pass without checking anything unless these are set:
-
-```bash
-export VEIN_TEST_MYSQL="host:port:user:password:database"
-```
-
-```bash
-export VEIN_TEST_PG="host:port:user:password:database"
-```
-
-`vein --shot table --headless-render out.png --frames 3` renders a screen without opening a window (see `src/shots.blood`). `VEIN_HOME` moves the settings folder, which is normally `~/Library/Application Support/Vein`.
+[MIT](LICENSE)

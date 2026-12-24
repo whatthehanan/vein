@@ -4,10 +4,13 @@ Vein is an [MCP](https://modelcontextprotocol.io) server. Claude and other AI cl
 
 ## Before you start
 
-1. Build Vein with `scripts/build.sh` and copy `build/Vein.app` to `/Applications`. If you keep it elsewhere, change the path in the steps below. It must be a full path.
+1. [Install Vein](../README.md#install) in `/Applications`. If you keep it elsewhere, change the path in the steps below. It must be a full path.
 2. Open Vein and save at least one connection, with its password.
+3. Check that you're happy for the client to read [every connection you saved](#what-a-client-can-and-cant-do).
 
 ## Add it to a client
+
+The Claude Code steps have been tried. The Claude Desktop and Cursor steps haven't been yet, so please [open an issue](https://github.com/whatthehanan/vein/issues) if one is wrong.
 
 ### Claude Code
 
@@ -86,13 +89,13 @@ Any client that can run a local (stdio) MCP server works. Give it this command:
 - One statement at a time, without a `;` inside text or a comment in front.
 - 100 rows unless more are asked for, and 1,000 at most. Long answers and long values are cut, and the answer says so.
 - A query is stopped after 30 seconds, or when the client cancels it. Calls run one after another.
-- PostgreSQL hasn't been tested yet.
+- PostgreSQL hasn't been tried against a real server yet.
 - Local clients only: there is no HTTP server.
 
 ## If something goes wrong
 
-- **A window opens, or the client can't connect.** The installed Vein is older than MCP support. Build and install it again.
-- **macOS asks about the Keychain.** Choose Always Allow. It asks again after each rebuild, because the app isn't signed with a developer certificate.
+- **A window opens, or the client can't connect.** The installed Vein is older than 0.2.0, the first version with MCP support. Install the [latest release](https://github.com/whatthehanan/vein/releases/latest).
+- **macOS asks about the Keychain.** Choose Always Allow. It may ask again after an update or a rebuild, because the app isn't signed with a developer certificate.
 - **"Vein found no password for this connection."** Open the connection in Vein and save its password.
 - **"No database selected."** Pass `schema`, or set a database on the connection.
 
