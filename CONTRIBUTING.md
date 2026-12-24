@@ -116,3 +116,4 @@ For maintainers:
    ```
 
 3. Create a GitHub release tagged `vX.Y.Z` with the zip attached. Say what's new, how to install it and which limits are known.
+4. In [homebrew-tap](https://github.com/whatthehanan/homebrew-tap), change `version` and `sha256` in `Casks/vein.rb`. `shasum -a 256` on the zip gives the checksum. Until then, Homebrew keeps installing the old version.
