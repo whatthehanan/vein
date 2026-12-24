@@ -1,0 +1,230 @@
+/// `vein mcp`: the MCP server a client such as Claude starts and talks to over stdin and stdout.
+/// No window. It reads the saved connections and never writes them, so it can run beside the app.
+/// Each call opens its own read-only connection, so nothing carries over between calls.
+namespace vein
+
+bundle McpSys = { DbSys, std.sys.Env, std.sys.Fs, std.sys.Stdio, ui.desktop.CredentialHost }
+
+const MCP_TIMEOUT_NS: u64 = 30_000_000_000
+/// How long answers may still take once the client has closed our input.
+const MCP_GRACE_NS: u64 = 2_000_000_000
+
+struct McpJob { id: str, modern: bool, tool: str, args: McpArgs }
+
+@derive(Copy, Eq) enum McpStop { No, Cancelled, TimedOut }
+
+/// The call being served, and the ids still waiting. Shared by the three threads.
+struct McpNow {
+    waiting: Vec<str> = []
+    id: str = ""
+    /// Set while a query can be stopped. Cleared under the lock before its connection closes.
+    key: Option<CancelKey> = .None
+    profile: Profile = Profile {}
+    password: str = ""
+    deadline: u64 = 0
+    stop: McpStop = .No
+    /// The stop has been passed on to the database.
+    told: bool = false
+}
+
+priv fn mcp_say(gate: std.sync.Mutex<u64>, text: str) needs { std.sys.Stdio } {
+    let line = std.bytes.of_str("$text\n")
+    gate.with { mut n => { n += 1; std.sys.Stdio.write_out(line) catch { _ => {} } } }
+}
+
+priv fn mcp_find(profiles: Vec<Profile>, want: str) -> Profile fails { DbError } {
+    for p in profiles { if p.id == want { return p.clone() } }
+    let low = std.text.ascii_lower_str(want)
+    let hits = [p.clone() for p in profiles if std.text.ascii_lower_str(p.name) == low]
+    if hits.len() == 1 { return hits[0].clone() }
+    if hits.len() > 1 { fail DbError { message: "Several connections are named $want. Use the id from list_connections." } }
+    fail DbError { message: "There is no connection named $want. Call list_connections to see what there is." }
+}
+
+/// Runs one checked statement in a read-only transaction that is always rolled back.
+pub fn mcp_query(mut s: Session, sql: str, limit: u64) -> ResultSet needs { DbSys } fails { DbError } {
+    let text = bare_statement(sql)
+    match s.engine {
+        .Sqlite => must_run(mut s, text, limit)?
+        .Mysql => {
+            // The server stops early instead of sending rows that would be dropped.
+            let _ = must(mut s, "SET SESSION sql_select_limit = ${limit + 1}")?
+            let _ = must(mut s, "START TRANSACTION READ ONLY")?
+            let r = must_run(mut s, text, limit)?
+            let _ = s.run("ROLLBACK", 1)
+            r
+        }
+        .Postgres => {
+            let _ = must(mut s, "BEGIN READ ONLY")?
+            let w = opening_word(text)
+            let r = if w == "show" || w == "explain" { must_run(mut s, text, limit)? } else {
+                let _ = must(mut s, "DECLARE vein_mcp NO SCROLL CURSOR FOR $text")?
+                must_run(mut s, "FETCH FORWARD ${limit + 1} FROM vein_mcp", limit)?
+            }
+            let _ = s.run("ROLLBACK", 1)
+            r
+        }
+    }
+}
+
+priv fn must_run(mut s: Session, sql: str, limit: u64) -> ResultSet needs { DbSys } fails { DbError } {
+    let r = s.run(sql, limit)
+    if r.is_err() { fail DbError { message: r.error.clone() } }
+    r
+}
+
+/// Does what a tool promises on an open session.
+pub fn mcp_serve(mut s: Session, p: Profile, tool: str, a: McpArgs) -> str needs { DbSys } fails { DbError } {
+    if tool == "list_tables" { return mcp_catalog(load_catalog(mut s, a.schema)?, a.search) }
+    // Picks the only database of a MySQL server when the connection doesn't name one.
+    let schema = a.schema.clone()
+    if tool == "describe_table" || (p.engine is .Mysql && p.database.is_empty() && schema.is_empty()) { schema = load_catalog(mut s, schema)?.schema.clone() }
+    else { use_schema(mut s, schema)? }
+    if tool == "describe_table" {
+        let info = describe(mut s, schema, a.table)?
+        if info.columns.len() == 0 { fail DbError { message: "There is no table named ${a.table}. Call list_tables to see what there is." } }
+        return mcp_table(info)
+    }
+    mcp_rows(mcp_query(mut s, a.sql, a.max_rows)?)
+}
+
+/// Runs one tool. The answer is JSON text; a failure is a message for the model.
+priv fn mcp_do(now: std.sync.Mutex<McpNow>, watch: std.sync.Channel<u64>, job: McpJob) -> str needs { McpSys } fails { DbError } {
+    let (saved, note) = load_saved()
+    if !note.is_empty() { fail DbError { message: note.clone() } }
+    if job.tool == "list_connections" { return mcp_connections(saved.profiles) }
+    let found = mcp_find(saved.profiles, job.args.connection)?
+    let p = Profile { read_only: true, ..found.clone() }
+    if job.tool == "run_query" {
+        let why = mcp_refusal(job.args.sql, p.engine)
+        if !why.is_empty() { fail DbError { message: why } }
+    }
+    let stored = if p.engine is .Sqlite { Option<str>.Some("") } else { password_get(p.id) }
+    let pw = stored ?? ""
+    let s = session_open(p, pw, false) catch { e => {
+        let refused = e.message.contains("denied") || e.message.contains("uthentication")
+        fail DbError { message: if stored is .None && refused { "${e.message}\nVein found no password for this connection in the Keychain. Open the connection in Vein and save its password." } else { e.message.clone() } }
+    } }
+    let key = s.cancel_key()
+    let until = std.sys.Clock.now() + MCP_TIMEOUT_NS
+    now.with { mut n => { n.key = .Some(key); n.profile = p.clone(); n.password = pw.clone(); n.deadline = until } }
+    let _ = watch.try_send(1)
+    let got = try mcp_serve(mut s, p, job.tool, job.args)
+    now.with { mut n => n.key = .None }
+    session_close(move s)
+    match move got { .Ok(t) => t, .Err(e) => fail DbError { message: e.message.clone() } }
+}
+
+priv fn mcp_worker(now: std.sync.Mutex<McpNow>, gate: std.sync.Mutex<u64>, jobs: std.sync.Channel<McpJob>, watch: std.sync.Channel<u64>, done: std.sync.WaitFlag) needs { McpSys } {
+    loop {
+        let job = jobs.recv() catch { _ => break }
+        let wanted = now.with { mut n => {
+            let had = n.waiting.contains(job.id)
+            if had {
+                let id = job.id.clone()
+                n.waiting.retain(|w| w != id)
+                n.id = move id
+                n.stop = .No
+                n.told = false
+            }
+            had
+        } }
+        if !wanted { continue }
+        let got = try mcp_do(now, watch, job)
+        let (text, failed) = match move got { .Ok(t) => (t, false), .Err(e) => (e.message.clone(), true) }
+        let stop = now.with { mut n => { n.id = ""; n.stop } }
+        if stop is .Cancelled { continue }
+        if stop is .TimedOut && failed { text = "The query was stopped after 30 seconds. Narrow it down, or add a LIMIT." }
+        mcp_say(gate, mcp_tool_result(job.id, text, failed, job.modern))
+    }
+    std.sync.Channel.close(watch)
+    done.notify_all()
+}
+
+/// Stops the query that was cancelled or ran out of time. Asleep unless one is running.
+priv fn mcp_watchdog(now: std.sync.Mutex<McpNow>, watch: std.sync.Channel<u64>, nap: std.sync.WaitFlag) needs { DbSys } {
+    loop {
+        let _ = watch.recv() catch { _ => return }
+        loop {
+            let t = std.sys.Clock.now()
+            let (busy, remote) = now.with { mut n => {
+                let .Some(key) = n.key else { return (false, Option<(Profile, str, CancelKey)>.None) }
+                if n.stop is .No && t > n.deadline { n.stop = .TimedOut }
+                if n.stop is .No || n.told { return (true, .None) }
+                n.told = true
+                // Under the lock, so the handle can't be closed meanwhile.
+                if key.engine is .Sqlite { SqliteSys.interrupt(key.id); n.told = false; return (true, .None) }
+                (true, .Some((n.profile.clone(), n.password.clone(), key)))
+            } }
+            if !busy { break }
+            if remote is .Some((p, pw, key)) { try { cancel_remote(p, pw, key)? } catch { _ => {} } }
+            let _ = nap.wait_timeout(50_000_000)
+        }
+    }
+}
+
+/// Reads what the client sends, and answers whatever needs no database at once.
+priv fn mcp_reader(now: std.sync.Mutex<McpNow>, gate: std.sync.Mutex<u64>, jobs: std.sync.Channel<McpJob>, done: std.sync.WaitFlag) needs { std.sys.Stdio, std.sys.Process } {
+    let buf = std.bytes.Bytes.new()
+    let seen: u64 = 0
+    let legacy = false
+    loop {
+        let got = std.sys.Stdio.read_in(mut buf) catch { _ => 0 }
+        if got == 0 { break }
+        let from: u64 = 0
+        while seen < buf.len() {
+            if buf.view_of()[seen] == '\n' {
+                let line = std.text.from_utf8_lossy(buf.view_of()[from..seen])
+                from = seen + 1
+                if !line.trim().is_empty() {
+                    match mcp_read(line, mut legacy) {
+                        .Nothing => {}
+                        .Answer { text } => mcp_say(gate, text)
+                        .Refuse { id, modern, why } => mcp_say(gate, mcp_tool_result(id, why, true, modern))
+                        .Cancel { id } => now.with { mut n => { n.waiting.retain(|w| w != id); if n.id == id { n.stop = .Cancelled } } }
+                        .Call { id, modern, tool, args } => {
+                            now.with { mut n => n.waiting.push(id.clone()) }
+                            let _ = jobs.try_send(McpJob { id, modern, tool, args })
+                        }
+                    }
+                }
+            }
+            seen += 1
+        }
+        if from > 0 {
+            let rest = buf.view_of()[from..buf.len()].to_vec()
+            buf.clear()
+            buf.push_bytes(rest)
+            seen = buf.len()
+        }
+    }
+    std.sync.Channel.close(jobs)
+    // The client is gone, so don't wait long for a query nobody will read.
+    let _ = done.wait_timeout(MCP_GRACE_NS)
+    std.sys.Process.exit(0)
+}
+
+/// Serves one client until it closes our input. The calls run on this thread because the Keychain
+/// isn't open to the others.
+pub fn mcp_main() -> u8 needs { McpSys, std.sys.Process, std.tasks.Tasks } {
+    let now = std.sync.Mutex.new(McpNow {})
+    let gate = std.sync.Mutex.new(0u64)
+    let jobs = std.sync.Channel.unbounded<McpJob>()
+    let watch = std.sync.Channel.unbounded<u64>()
+    let done = std.sync.WaitFlag.new()
+    let nap = std.sync.WaitFlag.new()
+    scope {
+        let a = fork { mcp_reader(now, gate, jobs, done) }
+        let b = fork { mcp_watchdog(now, watch, nap) }
+        mcp_worker(now, gate, jobs, watch, done)
+        std.tasks.Task.join_ok(move a)
+        std.tasks.Task.join_ok(move b)
+    }
+    std.sync.WaitFlag.close(move done)
+    std.sync.WaitFlag.close(move nap)
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move watch)
+    let _ = std.sync.Mutex.into_inner(move now)
+    let _ = std.sync.Mutex.into_inner(move gate)
+    0u8
+}

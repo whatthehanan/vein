@@ -1,6 +1,6 @@
 # Vein
 
-A native macOS database client written in [Blood](https://blood-lang.org), for SQLite, MySQL and PostgreSQL.
+A native macOS database client written in [Blood](https://blood-lang.org), for SQLite, MySQL and PostgreSQL. It is also an [MCP server](#mcp), so Claude and other AI clients can explore your databases, read-only.
 
 ## Build and run
 
@@ -24,7 +24,30 @@ Running `blood` yourself? Set `DEVELOPER_DIR=/Library/Developer/CommandLineTools
 - **SQL**: highlighting, autocomplete from your schema and aliases, formatting, run one statement or all, several results per run, stop, saved queries and history. A `DELETE` or `UPDATE` without `WHERE`, among others, asks first.
 - **Getting around**: ⌘K finds any table, query or action. ⌘/ lists the shortcuts.
 - **Export and copy**: CSV, JSON, SQL `INSERT` and Markdown.
+- **AI clients**: an MCP server that lists connections, describes tables and runs read-only queries.
 - Light and dark themes.
+
+## MCP
+
+Save a connection in Vein, copy `build/Vein.app` to `/Applications`, then add it to Claude Code:
+
+```bash
+claude mcp add --scope user vein -- /Applications/Vein.app/Contents/MacOS/vein mcp
+```
+
+For Claude Desktop, Cursor and most other clients, add this to their MCP settings:
+
+```json
+{ "mcpServers": { "vein": { "command": "/Applications/Vein.app/Contents/MacOS/vein", "args": ["mcp"] } } }
+```
+
+- **Four tools**: `list_connections`, `list_tables`, `describe_table` and `run_query`.
+- **Always read-only**, even for connections you can edit in the app.
+- **No window needed**: the client starts Vein in the background.
+- **Bounded**: up to 1,000 rows a query, stopped after 30 seconds or when the client cancels.
+- **Passwords stay in the Keychain**. Every saved connection is available, though, and query results go to the AI client.
+
+[docs/mcp.md](docs/mcp.md) has the steps for each client, the tools' arguments, what read-only covers, and troubleshooting.
 
 ## Limits
 

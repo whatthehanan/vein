@@ -1,0 +1,117 @@
+/// The MCP messages, the read-only check, and every tool against a real SQLite file.
+namespace vein
+
+bundle McpTestSys = { DbSys, std.sys.Host }
+
+priv fn modern(method: str, more: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":\"a\",\"method\":\"$method\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}}$more}}"
+}
+
+/// The answer to one line, or what else it calls for in brackets.
+priv fn said(line: str, mut legacy: bool) -> str {
+    match mcp_read(line, mut legacy) {
+        .Nothing => "[nothing]"
+        .Answer { text } => text
+        .Call { id, tool, args, .. } => "[call $id $tool ${args.connection} ${args.max_rows}]"
+        .Refuse { why, .. } => "[refuse] $why"
+        .Cancel { id } => "[cancel $id]"
+    }
+}
+
+test "mcp: the current revision needs no handshake" {
+    let old = false
+    let d = said(modern("server/discover", ""), mut old)
+    assert d.contains("\"supportedVersions\":[\"2026-07-28\"]") && d.contains("\"resultType\":\"complete\"") && d.contains("\"ttlMs\"") && d.contains("\"id\":\"a\"")
+    let t = said(modern("tools/list", ""), mut old)
+    assert t.contains("run_query") && t.contains("\"cacheScope\"") && !t.contains("\n")
+    assert std.json.Doc.parse(t)?.root().is_object()
+    assert said(modern("ping", ""), mut old).contains("-32601")
+    assert said(modern("tools/list", "").replace("2026-07-28", "1900-01-01"), mut old).contains("-32022")
+    assert said("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}", mut old).contains("-32602")
+    assert !old
+}
+
+test "mcp: older clients open with initialize" {
+    let old = false
+    let hello = "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\"}}"
+    let r = said(hello, mut old)
+    assert old && r.contains("\"protocolVersion\":\"2025-06-18\"") && !r.contains("resultType")
+    assert said(hello.replace("2025-06-18", "2025-03-26"), mut old).contains("\"protocolVersion\":\"2024-11-05\"")
+    assert said(hello.replace("2025-06-18", "2026-07-28"), mut old).contains("\"protocolVersion\":\"2025-11-25\"")
+    assert said("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}", mut old) == "[nothing]"
+    assert said("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}", mut old) == "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{}}"
+    let t = said("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\"}", mut old)
+    assert t.contains("run_query") && !t.contains("ttlMs")
+}
+
+test "mcp: bad and odd messages" {
+    let old = true
+    assert said("nope", mut old).contains("-32700")
+    assert said("[]", mut old).contains("-32600")
+    assert said("{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"ping\"}", mut old).contains("-32600")
+    assert said("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":7}}", mut old) == "[cancel 7]"
+    assert said(modern("tools/call", ",\"name\":\"nope\""), mut old).contains("Unknown tool")
+    assert said(modern("tools/call", ",\"name\":\"run_query\",\"arguments\":{\"connection\":\"x\"}"), mut old).starts_with("[refuse]")
+    assert said(modern("tools/call", ",\"name\":\"run_query\",\"arguments\":{\"connection\":\"x\",\"sql\":\"select 1\",\"max_rows\":0}"), mut old).starts_with("[refuse]")
+    assert said(modern("tools/call", ",\"name\":\"run_query\",\"arguments\":{\"connection\":\"x\",\"sql\":\"select 1\",\"max_rows\":5}"), mut old) == "[call \"a\" run_query x 5]"
+}
+
+test "mcp: only reads get through" {
+    for e in [Engine.Sqlite, Engine.Mysql, Engine.Postgres] {
+        for ok in ["select 1", " (select 1) union (select 2);\n", "WITH a AS (select 1) select * from a", "explain select 1"] { assert mcp_refusal(ok, e).is_empty() }
+        for bad in ["delete from t", "commit", "select 1; delete from t", "set transaction read write", "attach 'x' as y", "vacuum into 'x'", "call p()", "copy t to '/tmp/x'", "-- hi\nselect 1", "/* /* */ select */ commit", "select E'\\''; commit; --'", "selectx", ""] {
+            assert !mcp_refusal(bad, e).is_empty()
+        }
+    }
+    assert !mcp_refusal("select 1 into outfile '/tmp/x'", .Mysql).is_empty()
+    assert !mcp_refusal("select /*!50000 1 */", .Mysql).is_empty()
+    assert !mcp_refusal("pragma table_info(t)", .Postgres).is_empty()
+}
+
+test "mcp: connections never show the user" {
+    let list = mcp_connections([Profile { id: "c1", name: "Shop", engine: .Mysql, user: "root", database: "shop" }])
+    assert list.contains("127.0.0.1:3306/shop") && !list.contains("root")
+}
+
+priv fn make_items(p: Profile) needs { DbSys } fails { DbError } {
+    let s = session_open(p, "", true)?
+    defer session_close(move s)
+    let _ = must(mut s, "create table items (id integer primary key, title text, price real)")?
+    let _ = must(mut s, "insert into items (title, price) values ('it''s \"é\"', 1.5), (null, 2), ('c', 3)")?
+}
+
+priv fn check_tools(p: Profile) needs { DbSys } fails { DbError } {
+    let s = session_open(Profile { read_only: true, ..p.clone() }, "", false)?
+    defer session_close(move s)
+    expect(mcp_serve(mut s, p, "list_tables", McpArgs {})?.contains("{\"name\":\"items\",\"type\":\"table\"}"), "listing")?
+    expect(!mcp_serve(mut s, p, "list_tables", McpArgs { search: "zzz" })?.contains("items"), "searching")?
+    expect(mcp_serve(mut s, p, "describe_table", McpArgs { table: "items" })?.contains("\"primary_key\":true"), "describing")?
+    let gone = try mcp_serve(mut s, p, "describe_table", McpArgs { table: "gone" })
+    expect(gone.is_err(), "refusing a missing table")?
+    let r = mcp_serve(mut s, p, "run_query", McpArgs { sql: "select id, title, price from items order by id;", max_rows: 2 })?
+    expect(r.contains("[1,\"it's \\\"é\\\"\",1.5],[2,null,2.0]") && r.contains("\"row_count\":2,\"truncated\":true"), "querying")?
+    // Past the check on the text, the file itself is open read-only.
+    let wrote = try mcp_query(mut s, "with x as (select 1) delete from items", 10)
+    expect(wrote.is_err(), "refusing a write")?
+    expect(mcp_serve(mut s, p, "run_query", McpArgs { sql: "select count(*) from items" })?.contains("[[3]]"), "counting")?
+}
+
+test "mcp: tools read a SQLite file and can't change it" {
+    provide { McpTestSys } {
+        let dir = std.r#test.TempDir.with_prefix("vein-mcp")?
+        let p = Profile { engine: .Sqlite, path: std.path.join(dir.path(), "t.db") }
+        let bad = try { make_items(p)?; check_tools(p)?; "" } catch { e => e.message.clone() }
+        dir.close()?
+        assert bad == ""
+    }
+}
+
+test "mcp: a long answer is cut" {
+    let r = ResultSet { cols: [Column { name: "x" }] }
+    let long = ""
+    for _ in 0..3000 { long.push("éa€") }
+    for _ in 0..50 { r.rows.push([.Some(long.clone())]) }
+    let text = mcp_rows(r)
+    assert text.len() <= MCP_ANSWER_MAX + 200 && text.contains("\"truncated\":true") && text.contains("bytes in all")
+    assert std.json.Doc.parse(text)?.root().is_object()
+}
