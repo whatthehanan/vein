@@ -156,3 +156,11 @@ test "closing the other tabs keeps those with staged changes" {
     update(mut s, .CloseOthers(2), mut fx)
     assert s.conns[0].tabs.len() == 2 && s.conns[0].tabs[0].id == 1 && s.conns[0].tabs[1].id == 3 && s.conns[0].active == 1
 }
+
+test "the sidebar lists tables before views, and the best match first while searching" {
+    let c = Conn { slot: 0, profile: Profile { id: "a", name: "Demo" }, phase: .Ready }
+    c.catalog.objects = [Object { name: "active_users", kind: .View }, Object { name: "orders" }, Object { name: "totals", kind: .View }, Object { name: "users" }]
+    assert c.listed() == [1u64, 3, 0, 2]
+    c.search = "users"
+    assert c.listed() == [3u64, 0]
+}

@@ -226,15 +226,21 @@ pub fn Tab.pages(t: Tab) -> Option<u64> {
 /// The tab holds something that closing would lose.
 pub fn Tab.dirty(t: Tab) -> bool { t.kind is .Table && t.grids[0].pending() > 0 }
 
-/// The objects the sidebar lists, as indexes into the catalog: tables first, best match first
-/// while searching.
+/// The objects the sidebar lists, as indexes into the catalog: tables and then views, or the best
+/// match first while searching.
 pub fn Conn.listed(c: Conn) -> Vec<u64> {
     let hits: Vec<(u64, u64)> = []
     for i in 0..c.catalog.objects.len() {
         let score = fuzzy(c.catalog.objects[i].name, c.search)
         if score > 0 { hits.push((score, i)) }
     }
-    if !c.search.is_empty() { hits.sort_by(|a, b| if a.0 != b.0 { b.0.cmp(a.0) } else { a.1.cmp(b.1) }) }
+    if c.search.is_empty() {
+        let tables = [h.1 for h in hits if !(c.catalog.objects[h.1].kind is .View)]
+        let views = [h.1 for h in hits if c.catalog.objects[h.1].kind is .View]
+        for i in views { tables.push(i) }
+        return tables
+    }
+    hits.sort_by(|a, b| if a.0 != b.0 { b.0.cmp(a.0) } else { a.1.cmp(b.1) })
     [h.1 for h in hits]
 }
 
