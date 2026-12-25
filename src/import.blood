@@ -1,0 +1,304 @@
+/// Reading CSV and SQL files. Pure, no I/O. Positions are byte offsets into the whole file.
+namespace vein
+
+/// Rows and bytes that go into one INSERT.
+pub const BATCH_ROWS: u64 = 500
+pub const BATCH_BYTES: u64 = 262144
+
+// ---- CSV
+
+/// Reads the record at `at` and moves past it. A bare empty cell is `.None`, and a quoted one is "".
+pub fn csv_row(b: [u8], mut at: u64, sep: u8) -> Vec<Option<str>> {
+    let out: Vec<Option<str>> = []
+    let n = b.len()
+    loop {
+        let cell = std.bytes.Bytes.new()
+        let quoted = at < n && b[at] == '"'
+        if quoted {
+            at += 1
+            while at < n {
+                if b[at] == '"' {
+                    if at + 1 < n && b[at + 1] == '"' { cell.push_byte('"'); at += 2; continue }
+                    at += 1
+                    break
+                }
+                cell.push_byte(b[at])
+                at += 1
+            }
+        }
+        let from = at
+        while at < n && b[at] != sep && b[at] != '\n' && b[at] != '\r' { at += 1 }
+        cell.push_bytes(b[from..at])
+        out.push(if cell.len() == 0 && !quoted { .None } else { .Some(cell.into_str_lossy()) })
+        if at < n && b[at] == sep { at += 1; continue }
+        if at < n && b[at] == '\r' { at += 1 }
+        if at < n && b[at] == '\n' { at += 1 }
+        return out
+    }
+}
+
+/// Moves past blank lines.
+pub fn csv_skip(b: [u8], mut at: u64) { while at < b.len() && (b[at] == '\n' || b[at] == '\r') { at += 1 } }
+
+/// The separator that splits the first lines most evenly.
+pub fn csv_sep(b: [u8], from: u64) -> u8 {
+    let best: u8 = ','
+    let most = 1u64
+    let seps: Vec<u8> = [',', ';', '\t', '|']
+    for sep in seps {
+        let at = from
+        let want = 0u64
+        let even = true
+        for i in 0..20u64 {
+            csv_skip(b, mut at)
+            if at >= b.len() { break }
+            let k = csv_row(b, mut at, sep).len()
+            if i == 0 { want = k } else if k != want { even = false }
+        }
+        if even && want > most { best = sep; most = want }
+    }
+    best
+}
+
+/// What a column of a new table can hold. Each one also fits what comes before it.
+@derive(Copy, Eq, Show) pub enum Guess { Empty, Int, Real, Text }
+
+pub fn guess(cell: Option<str>) -> Guess {
+    let .Some(s) = cell else { return .Empty }
+    if !is_plain_number(s) { return .Text }
+    let digits = if s.starts_with("-") { slice_text(s, 1, s.len()) } else { s.clone() }
+    // "007" and long numbers would come back changed.
+    if (digits.len() > 1 && digits.starts_with("0") && !digits.starts_with("0.")) || digits.starts_with(".") || digits.ends_with(".") { return .Text }
+    if digits.contains(".") { if digits.len() > 16 { .Text } else { .Real } } else if digits.len() > 18 { .Text } else { .Int }
+}
+
+pub fn Guess.wider(a: Guess, b: Guess) -> Guess {
+    if a is .Text || b is .Text { return .Text }
+    if a is .Real || b is .Real { return .Real }
+    if a is .Int || b is .Int { return .Int }
+    .Empty
+}
+
+pub fn Guess.sql(g: Guess, engine: Engine) -> str {
+    match g {
+        .Int => if engine is .Sqlite { "INTEGER" } else { "BIGINT" }
+        .Real => match engine { .Sqlite => "REAL", .Mysql => "DOUBLE", .Postgres => "NUMERIC" }
+        _ => if engine is .Mysql { "LONGTEXT" } else { "TEXT" }
+    }
+}
+
+/// True when a first row reads like column names: all there, all different and no numbers.
+pub fn looks_like_header(row: Vec<Option<str>>) -> bool {
+    for i in 0..row.len() {
+        let .Some(s) = row[i] else { return false }
+        if s.trim().is_empty() || is_plain_number(s.trim()) { return false }
+        for j in 0..i { if row[j] == row[i] { return false } }
+    }
+    true
+}
+
+/// A cell as a SQL literal for `col`. `nulls` says that a bare empty cell means NULL.
+pub fn cell_sql(cell: Option<str>, col: ColumnInfo, nulls: bool, engine: Engine) -> str {
+    let kind = kind_of(col.ty)
+    if cell is .Some(s) { if !s.is_empty() || kind is .Text { return literal(cell, kind, engine) } }
+    if !nulls && kind is .Text { return "''" }
+    if col.nullable { return "NULL" }
+    if col.default is .None && kind is .Text { return "''" }
+    // Fills in a serial or auto_increment key. SQLite does that for NULL.
+    if engine is .Sqlite { "NULL" } else { "DEFAULT" }
+}
+
+// ---- SQL scripts
+
+@derive(Copy, Eq, Show) pub enum PieceKind { Sql, Copy, Command }
+
+/// One statement of a script. For COPY, `from` and `to` are the statement, and the rows follow it.
+@derive(Copy)
+pub struct Piece { pub kind: PieceKind = .Sql, pub from: u64 = 0, pub to: u64 = 0, pub rows_from: u64 = 0, pub rows_to: u64 = 0 }
+
+/// Walks a script one statement at a time, so a file of any size needs no list of tokens. Unlike
+/// `split`, it knows what dumps contain: DELIMITER, MySQL's /*! comments, psql commands and COPY rows.
+pub struct Script { pub at: u64 = 0, priv ends: str = ";" }
+
+priv fn starts(b: [u8], at: u64, word: str) -> bool {
+    if word.is_empty() || at + word.len() > b.len() { return false }
+    for i in 0..word.len() { if std.text.ascii_lower(b[at + i]) != word.byte(i) { return false } }
+    true
+}
+
+priv fn line_stop(b: [u8], at: u64) -> u64 { let i = at; while i < b.len() && b[i] != '\n' { i += 1 }; i }
+
+/// The end of a comment at `at`, or `at` when there is none. A comment MySQL would run isn't one.
+priv fn comment_end(b: [u8], at: u64, engine: Engine) -> u64 {
+    let n = b.len()
+    let next: u8 = if at + 1 < n { b[at + 1] } else { 0 }
+    if b[at] == '-' && next == '-' && (!(engine is .Mysql) || at + 2 >= n || b[at + 2] <= ' ') { return line_stop(b, at) }
+    if b[at] == '#' && engine is .Mysql { return line_stop(b, at) }
+    if b[at] != '/' || next != '*' || (engine is .Mysql && (starts(b, at, "/*!") || starts(b, at, "/*m!"))) { return at }
+    block_end(b, at)
+}
+
+priv fn block_end(b: [u8], at: u64) -> u64 {
+    let i = at + 2
+    while i + 1 < b.len() && !(b[i] == '*' && b[i + 1] == '/') { i += 1 }
+    std.num.min(i + 2, b.len())
+}
+
+pub fn Script.next(mut s: Script, b: [u8], engine: Engine) -> Option<Piece> {
+    let n = b.len()
+    loop {
+        while s.at < n && is_space(b[s.at]) { s.at += 1 }
+        if s.at >= n { return .None }
+        let past = comment_end(b, s.at, engine)
+        if past > s.at { s.at = past; continue }
+        if engine is .Mysql && starts(b, s.at, "delimiter ") {
+            let to = line_stop(b, s.at)
+            s.ends = std.text.from_utf8_lossy(b[s.at + 10..to]).trim()
+            if s.ends.is_empty() { s.ends = ";" }
+            s.at = to
+            continue
+        }
+        if s.ends == ";" && b[s.at] == ';' { s.at += 1; continue }
+        break
+    }
+    let from = s.at
+    if engine is .Postgres && b[from] == '\\' {
+        s.at = line_stop(b, from)
+        return .Some(Piece { kind: .Command, from, to: s.at })
+    }
+    let i = from
+    let to = from
+    let words = 0u64
+    let copying = false
+    let creating = false
+    let body = false
+    let depth = 0u64
+    let prev = ""
+    while i < n {
+        let c = b[i]
+        if is_space(c) { i += 1; continue }
+        if (depth == 0 || s.ends != ";") && starts(b, i, s.ends) { break }
+        let past = comment_end(b, i, engine)
+        if past > i { i = past; continue }
+        if c == '\'' {
+            let e = i > from && (b[i - 1] == 'e' || b[i - 1] == 'E') && (i < 2 || !is_word_byte(b[i - 2]))
+            i = quoted_end(b, i, engine is .Mysql || (engine is .Postgres && e))
+        } else if c == '"' { i = quoted_end(b, i, engine is .Mysql) }
+        else if c == '`' { i = quoted_end(b, i, false) }
+        else if c == '/' && i + 1 < n && b[i + 1] == '*' { i = block_end(b, i) }
+        else if c == '$' && engine is .Postgres && dollar_tag(b, i) > 0 { i = dollar_end(b, i, dollar_tag(b, i)) }
+        else if is_word_start(c) {
+            let w0 = i
+            while i < n && is_word_byte(b[i]) { i += 1 }
+            if words < 8 || body {
+                let w = if i - w0 > 20 { "" } else { std.text.ascii_lower_str(std.text.from_utf8_lossy(b[w0..i])) }
+                if words == 0 { creating = w == "create"; copying = w == "copy" && engine is .Postgres }
+                if creating && words < 8 && (w == "trigger" || w == "procedure" || w == "function" || w == "event") { body = true }
+                if body {
+                    // "END IF" closes an IF, which never counted. "END CASE" is one end, not a new CASE.
+                    if (w == "if" || w == "loop" || w == "while" || w == "repeat") && prev == "end" { depth += 1 }
+                    else if w == "begin" || (w == "case" && prev != "end") { depth += 1 }
+                    else if w == "end" && depth > 0 { depth -= 1 }
+                }
+                prev = move w
+            }
+            words += 1
+        } else { i += 1 }
+        i = std.num.min(i, n)
+        to = i
+    }
+    s.at = std.num.min(i + s.ends.len(), n)
+    let p = Piece { from, to }
+    if copying && copy_target(std.text.from_utf8_lossy(b[from..std.num.min(to, from + 60000)])) is .Some(_) {
+        p.kind = .Copy
+        p.rows_from = std.num.min(line_stop(b, s.at) + 1, n)
+        p.rows_to = p.rows_from
+        while p.rows_to < n && !(b[p.rows_to] == '\\' && p.rows_to + 1 < n && b[p.rows_to + 1] == '.') { p.rows_to = std.num.min(line_stop(b, p.rows_to) + 1, n) }
+        s.at = line_stop(b, p.rows_to)
+    }
+    .Some(p)
+}
+
+/// The table and columns of `COPY t (a, b) FROM stdin`, or none when it is another kind of COPY.
+pub fn copy_target(sql: str) -> Option<str> {
+    let low = std.text.ascii_lower_str(sql).trim()
+    if !low.starts_with("copy ") || !low.ends_with(" from stdin") { return .None }
+    let t = sql.trim()
+    .Some(slice_text(t, 5, t.len() - 11).trim().clone())
+}
+
+priv fn hex_of(c: u8) -> Option<u8> { std.enc.hex_nibble(c) }
+
+/// One line of COPY's text format: cells split by tabs, with \N for NULL and backslash escapes.
+pub fn copy_cells(line: [u8]) -> Vec<Option<str>> {
+    let out: Vec<Option<str>> = []
+    let n = line.len()
+    let i = 0u64
+    loop {
+        let from = i
+        let cell = std.bytes.Bytes.new()
+        while i < n && line[i] != '\t' {
+            if line[i] != '\\' || i + 1 >= n { cell.push_byte(line[i]); i += 1; continue }
+            let c = line[i + 1]
+            i += 2
+            if c >= '0' && c <= '7' {
+                let v = (c - '0').to_u32()
+                let k = 0u64
+                while k < 2 && i < n && line[i] >= '0' && line[i] <= '7' { v = v * 8 + (line[i] - '0').to_u32(); i += 1; k += 1 }
+                cell.push_byte((v & 255).to_u8())
+            } else if c == 'x' && i < n && hex_of(line[i]) is .Some(_) {
+                let v = 0u32
+                let k = 0u64
+                while k < 2 && i < n { let .Some(d) = hex_of(line[i]) else { break }; v = v * 16 + d.to_u32(); i += 1; k += 1 }
+                cell.push_byte(v.to_u8())
+            } else { cell.push_byte(if c == 'n' { '\n' } else if c == 't' { '\t' } else if c == 'r' { '\r' } else if c == 'b' { 8u8 } else if c == 'f' { 12u8 } else if c == 'v' { 11u8 } else { c }) }
+        }
+        out.push(if i - from == 2 && line[from] == '\\' && line[from + 1] == 'N' { .None } else { .Some(cell.into_str_lossy()) })
+        if i >= n { return out }
+        i += 1
+    }
+}
+
+/// What running a script will do, found out without running it.
+pub struct ScriptPlan {
+    pub statements: u64 = 0
+    /// Statements that drop or empty something.
+    pub drops: u64 = 0
+    /// One transaction can hold all of it, so an error leaves nothing behind.
+    pub whole: bool = true
+    /// Why it can't run at all, or "".
+    pub problem: str = ""
+}
+
+pub fn plan_script(b: [u8], from: u64, engine: Engine) -> ScriptPlan {
+    let out = ScriptPlan {}
+    let s = Script { at: from }
+    loop {
+        let .Some(p) = s.next(b, engine) else { break }
+        if p.kind is .Command {
+            // pg_dump wraps its output in these two.
+            if starts(b, p.from, "\\restrict") || starts(b, p.from, "\\unrestrict") { continue }
+            if out.problem.is_empty() { out.problem = "Line ${line_at(b, 0, p.from) + 1} is a command for psql, which Vein can't run: ${std.text.from_utf8_lossy(b[p.from..std.num.min(p.to, p.from + 60)])}" }
+            continue
+        }
+        out.statements += 1
+        if p.kind is .Copy { continue }
+        let head = std.text.from_utf8_lossy(b[p.from..std.num.min(p.to, p.from + 160)])
+        let words = [std.text.ascii_lower_str(slice_text(head, t.from, t.to)) for t in lex(head, engine) if t.kind is .Word | .Keyword | .Func]
+        let w = if words.len() > 0 { words[0].clone() } else { "" }
+        let next = if words.len() > 1 { words[1].clone() } else { "" }
+        if w == "copy" && out.problem.is_empty() {
+            let low = std.text.ascii_lower_str(std.text.from_utf8_lossy(b[p.from..p.to]))
+            if low.contains("stdin") || low.contains("stdout") { out.problem = "Line ${line_at(b, 0, p.from) + 1} has a kind of COPY that Vein can't read. Make the dump with pg_dump's --inserts option." }
+        }
+        if w == "drop" || w == "truncate" || (w == "alter" && words.contains("drop")) { out.drops += 1 }
+        if (w == "begin" || w == "start" || w == "commit" || w == "end" || w == "rollback" || w == "savepoint" || w == "release" || w == "vacuum" || w == "pragma" || w == "attach" || w == "detach")
+            || (engine is .Postgres && (next == "database" || next == "tablespace" || next == "system" || words.contains("concurrently")))
+            || (engine is .Mysql && !(w == "insert" || w == "update" || w == "delete" || w == "replace" || w == "select" || w == "with")) { out.whole = false }
+    }
+    if out.statements == 0 && out.problem.is_empty() { out.problem = "There are no SQL statements in this file." }
+    out
+}
+
+/// How many line breaks there are from `from` to `to`.
+pub fn line_at(b: [u8], from: u64, to: u64) -> u64 { let k = 0u64; for i in from..to { if b[i] == '\n' { k += 1 } }; k }

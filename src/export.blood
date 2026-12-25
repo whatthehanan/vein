@@ -8,7 +8,8 @@ pub fn Format.ext(f: Format) -> str { match f { .Csv => "csv", .Json => "json", 
 pub fn Format.label(f: Format) -> str { match f { .Csv => "CSV", .Json => "JSON", .Sql => "SQL INSERT", .Markdown => "Markdown" } }
 
 priv fn csv_field(mut b: std.bytes.Bytes, s: str, sep: str) {
-    if s.contains(sep) || s.contains("\"") || s.contains("\n") || s.contains("\r") {
+    // In a file, "" tells an empty text from a NULL. Cells copied for a spreadsheet don't need it.
+    if (s.is_empty() && sep == ",") || s.contains(sep) || s.contains("\"") || s.contains("\n") || s.contains("\r") {
         b.push_byte('"')
         b.push_str(s.replace("\"", "\"\""))
         b.push_byte('"')

@@ -1,0 +1,120 @@
+/// Importing into real databases. SQLite always runs, the others as in live_tests.blood.
+namespace vein
+
+priv fn put_file(name: str, text: str) -> str needs { DbSys } {
+    let dir = "/tmp"
+    let path = "$dir/vein-import-$name-${std.sys.Clock.now()}"
+    std.sys.write_text(path, text) catch { _ => {} }
+    path
+}
+
+/// Imports CSV text, matching columns by name.
+priv fn csv_in(mut s: Session, schema: str, table: str, text: str) -> Loaded needs { DbSys } fails { DbError } {
+    let path = put_file("csv", text)
+    let l = look_at(path, true, s.engine)
+    if !l.error.is_empty() { return Loaded { error: l.error.clone() } }
+    let info = describe(mut s, schema, table)?
+    let j = Job { path: path.clone(), csv: true, size: l.size, schema: schema.clone(), table: table.clone(), sep: l.sep, header: l.header }
+    for i in 0..l.sample[0].len() { let head = l.sample[0][i].clone() ?? ""; for c in info.columns { if c.name == head { j.cols.push(c.clone()); j.from.push(i) } } }
+    let r = import_run(mut s, j, |_| false)
+    std.sys.Fs.remove(path) catch { _ => {} }
+    r
+}
+
+priv fn sql_in(mut s: Session, text: str) -> Loaded needs { DbSys } {
+    let path = put_file("sql", text)
+    let l = look_at(path, false, s.engine)
+    let r = if l.error.is_empty() { import_run(mut s, Job { path: path.clone(), size: l.size, whole: l.plan.whole }, |_| false) } else { Loaded { error: l.error.clone() } }
+    std.sys.Fs.remove(path) catch { _ => {} }
+    r
+}
+
+/// The same checks for every engine, in a table of its own.
+priv fn check_import(p: Profile, pw: str, schema: str) needs { DbSys } fails { DbError } {
+    let s = session_open(p, pw, true)?
+    let bad = try { check_import_in(mut s, schema)?; "" } catch { e => e.message.clone() }
+    let _ = s.run("DROP TABLE IF EXISTS vein_imp", 1)
+    let _ = s.run("DROP TABLE IF EXISTS vein_new", 1)
+    session_close(move s)
+    if !bad.is_empty() { fail DbError { message: bad } }
+}
+
+priv fn want(ok: bool, what: str) fails { DbError } { if !ok { fail DbError { message: what.clone() } } }
+
+priv fn check_import_in(mut s: Session, schema: str) needs { DbSys } fails { DbError } {
+    let e = s.engine
+    let _ = s.run("DROP TABLE IF EXISTS vein_imp", 1)
+    let _ = s.run("DROP TABLE IF EXISTS vein_new", 1)
+    let id = match e { .Sqlite => "integer primary key", .Mysql => "bigint auto_increment primary key", .Postgres => "bigint generated always as identity primary key" }
+    must(mut s, "CREATE TABLE vein_imp (id $id, name varchar(20) NOT NULL, note text, n int CHECK (n < 5000))")?
+    // More than one batch, with columns in another order.
+    let text = "note,name,n,id\n"
+    for i in 1..1201u64 { text.push("\"a, \"\"$i\"\"\\\nb\",é'$i,${if i % 2 == 0 { "" } else { "$i" }},$i\n") }
+    let r = csv_in(mut s, schema, "vein_imp", text)?
+    want(r.error == "" && r.done == 1200, "first: ${r.error} ${r.done}")?
+    let back = s.run("SELECT name, note, n FROM vein_imp WHERE id IN (7, 8) ORDER BY id", 5)
+    want(back.cell(0, 0) == "é'7" && back.cell(0, 1) == "a, \"7\"\\\nb" && back.cell(0, 2) == "7" && back.rows[1][2] is .None, "read back: ${back.cell(0, 1)}")?
+    // A bad row late in the file names its line, and nothing before it stays.
+    let late = "name,n\n"
+    for i in 0..700u64 { late.push("x,${if i == 650 { 9999u64 } else { i }}\n") }
+    let q = csv_in(mut s, schema, "vein_imp", late)?
+    want(q.error.starts_with("Line 652:") && !q.kept, "late: ${q.error}")?
+    want(s.run("SELECT count(*) FROM vein_imp", 1).cell(0, 0) == "1200", "a failed import left rows")?
+    if !(e is .Sqlite) { want(csv_in(mut s, schema, "vein_imp", "name,n\n${std.text.repeat("x", 21)},1\n")?.error.starts_with("Line 2:"), "too long a value went in")? }
+    // A new table, and none when it fails.
+    let path = put_file("new", "a,b\n1,x\n2,\n")
+    let l = look_at(path, true, e)
+    let j = Job { path: path.clone(), csv: true, size: l.size, schema: schema.clone(), table: "vein_new", create: true, sep: l.sep, header: true, from: [0, 1], cols: [ColumnInfo { name: "a", ty: l.guesses[0].sql(e) }, ColumnInfo { name: "b", ty: l.guesses[1].sql(e) }] }
+    let n = import_run(mut s, j, |_| true)
+    want(n.stopped && n.error == "Stopped." && s.run("SELECT 1 FROM vein_new", 1).is_err(), "a stopped import left its table")?
+    let m = import_run(mut s, j, |_| false)
+    want(m.error == "" && s.run("SELECT sum(a) FROM vein_new", 1).cell(0, 0) == "3", "new: ${m.error}")?
+    want(!import_run(mut s, j, |_| false).error.is_empty() && !s.run("SELECT 1 FROM vein_new", 1).is_err(), "a table that was there before is gone")?
+    std.sys.Fs.remove(path) catch { _ => {} }
+    // Scripts.
+    let t = sql_in(mut s, "INSERT INTO vein_new VALUES (10, 'x;y');\n-- c\nINSERT INTO vein_new VALUES (11, 'z');\nINSERT INTO nowhere VALUES (1);")
+    want(t.error.starts_with("Line 4:") && t.done == 2 && !t.kept, "script: ${t.error}")?
+    want(s.run("SELECT count(*) FROM vein_new", 1).cell(0, 0) == "2", "a failed script left rows")?
+    let u = sql_in(mut s, "INSERT INTO vein_new VALUES (10, 'x;y');\nUPDATE vein_new SET b = 'k' WHERE a = 10;")
+    want(u.error == "" && u.done == 2 && s.run("SELECT b FROM vein_new WHERE a = 10", 1).cell(0, 0) == "k", "script 2: ${u.error}")?
+}
+
+test "import into sqlite" {
+    provide { LiveSys } {
+        let path = put_file("db", "")
+        assert (try { check_import(Profile { path: path.clone() }, "", "main")?; "" } catch { e => e.message.clone() }) == ""
+        std.sys.Fs.remove(path) catch { _ => {} }
+    }
+}
+
+test "sqlite's own dump runs, and settings go back" {
+    provide { LiveSys } {
+        let path = put_file("dump", "")
+        let s = session_open(Profile { path: path.clone() }, "", true)?
+        let _ = s.run("PRAGMA foreign_keys = 1", 1)
+        let r = sql_in(mut s, "PRAGMA foreign_keys=OFF;\nBEGIN TRANSACTION;\nCREATE TABLE t(a);\nINSERT INTO t VALUES('x');\nCOMMIT;\n")
+        let on = s.run("PRAGMA foreign_keys", 1).cell(0, 0)
+        let n = s.run("SELECT count(*) FROM t", 1).cell(0, 0)
+        // A person's own open transaction is left alone.
+        let _ = s.run("BEGIN", 1)
+        let _ = s.run("INSERT INTO t VALUES('mine')", 1)
+        let busy = sql_in(mut s, "INSERT INTO t VALUES('theirs')")
+        let _ = s.run("COMMIT", 1)
+        let k = s.run("SELECT count(*) FROM t", 1).cell(0, 0)
+        session_close(move s)
+        std.sys.Fs.remove(path) catch { _ => {} }
+        assert r.error == "" && on == "1" && n == "1"
+        assert busy.error.contains("still open") && k == "2"
+    }
+}
+
+test "live: import into mysql and postgres" {
+    provide { LiveSys } {
+        for (name, engine) in [("VEIN_TEST_MYSQL", Engine.Mysql), ("VEIN_TEST_PG", Engine.Postgres)] {
+            if live_profile(name, engine) is .Some((p, pw)) {
+                let schema = if engine is .Postgres { "public" } else { p.database.clone() }
+                assert (try { check_import(p, pw, schema)?; "" } catch { e => e.message.clone() }) == ""
+            }
+        }
+    }
+}

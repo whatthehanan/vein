@@ -12,6 +12,11 @@ pub enum Req {
     /// Runs statements in order and stops at the first error. `atomic` wraps them in a
     /// transaction in which every statement must touch exactly one row.
     Run { tab: u64, seq: u64, stmts: Vec<str>, limit: u64, atomic: bool }
+    /// Reads a file to import. `table` is the one it goes into, or "" for a new one or a script.
+    Look { path: str, csv: bool, schema: str, table: str }
+    Import(Job)
+    /// Ends the import that is running, and undoes it.
+    StopImport
     Disconnect
     Test { profile: Profile, password: str }
     Cancel { profile: Profile, password: str, key: CancelKey }
@@ -26,6 +31,12 @@ pub enum Body {
     Described { tab: u64, info: TableInfo }
     DescribeFailed { tab: u64, error: str }
     Ran { tab: u64, seq: u64, results: Vec<ResultSet> }
+    Looked { found: Found, info: TableInfo }
+    /// An import runs on this connection, for stopping it.
+    ImportOn { key: CancelKey }
+    /// Bytes of the file that are done.
+    ImportAt { bytes: u64 }
+    Imported(Loaded)
     Tested { error: str }
     CancelFailed { error: str }
 }
@@ -77,8 +88,10 @@ priv fn serve(slot: u64, gen: u64, inbox: std.sync.Channel<Req>, out: std.sync.S
         answer(out, slot, gen, .ConnectFailed { error: e.message.clone() })
         return
     } }
+    // What arrived while an import was running.
+    let later: Vec<Req> = []
     loop {
-        let req = inbox.recv() catch { _ => return }
+        let req = if later.len() > 0 { later.remove(0) catch { _ => return } } else { inbox.recv() catch { _ => return } }
         if req is .Disconnect { return }
         if s.dead() {
             // The server dropped an idle connection. Whatever comes back is reported by the request itself.
@@ -102,6 +115,27 @@ priv fn serve(slot: u64, gen: u64, inbox: std.sync.Channel<Req>, out: std.sync.S
             .Run { tab, seq, stmts, limit, atomic } => {
                 let results = if atomic { run_atomic(mut s, stmts) } else { run_all(mut s, stmts, limit) }
                 answer(out, slot, gen, .Ran { tab, seq, results: move results })
+            }
+            .Look { path, csv, schema: sc, table } => {
+                let found = look_at(path, csv, profile.engine)
+                let info = TableInfo {}
+                if !table.is_empty() && found.error.is_empty() { try { info = describe(mut s, sc, table)? } catch { e => found.error = e.message.clone() } }
+                answer(out, slot, gen, .Looked { found: move found, info: move info })
+            }
+            .Import(j) => {
+                let stop = false
+                let told = 0u64
+                let r = import_apart(mut s, profile, password, j, |key| answer(out, slot, gen, .ImportOn { key }), |bytes| {
+                    loop {
+                        match inbox.try_recv() {
+                            .Ok(q) => { if q is .StopImport | .Disconnect { stop = true }; if !(q is .StopImport) { later.push(move q) } }
+                            .Err(_) => break
+                        }
+                    }
+                    if bytes >= told + j.size / 200 { told = bytes; answer(out, slot, gen, .ImportAt { bytes }) }
+                    stop
+                })
+                answer(out, slot, gen, .Imported(move r))
             }
             _ => {}
         }

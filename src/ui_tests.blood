@@ -194,3 +194,56 @@ test "the connection form turns TLS and a tunnel on, and asks for the SSH host" 
         assert s.overlay is .None
     }
 }
+
+/// The import dialog as it is once a file has been read.
+priv fn importing_people() -> State {
+    let s = opened()
+    let cols: Vec<ColumnInfo> = [ColumnInfo { name: "id", ty: "integer" }, ColumnInfo { name: "name", ty: "text" }, ColumnInfo { name: "size", ty: "int", extra: "stored generated" }]
+    let found = Found { path: "/x/new people.csv", csv: true, header: true, size: 40, records: 3, guesses: [.Text, .Int, .Int], sample: [[.Some("Name"), .Some("ID"), .Some("size")], [.Some("Ann"), .Some("1"), .Some("3")]] }
+    s.importer = Importer { table: "people", name: "new people", reading: true }
+    s.overlay = .Import
+    let fx: Vec<Fx> = []
+    on_reply(mut s, Reply { slot: 0, gen: 0, body: .Looked { found, info: TableInfo { name: "people", columns: move cols } } }, mut fx)
+    s
+}
+
+test "import pairs columns by name, and never fills in a generated one" {
+    let s = importing_people()
+    assert s.importer.into == [.Some(1), .Some(0), .None]
+    let j = import_job(s.importer, .Sqlite)
+    assert j.cols.len() == 2 && j.cols[0].name == "name" && j.from == [0, 1] && s.importer.rows() == 2
+    let fx: Vec<Fx> = []
+    update(mut s, .ImportHeader, mut fx)
+    assert s.importer.into == [.Some(0), .Some(1), .None] && s.importer.rows() == 3
+    // Picking a column that is taken moves it.
+    update(mut s, .ImportInto(1, .Some(0)), mut fx)
+    assert s.importer.into == [.None, .Some(0), .None]
+    update(mut s, .ImportInto(1, .None), mut fx)
+    assert import_problem(s.importer) != ""
+}
+
+test "a running import can be stopped but not hidden" {
+    let s = importing_people()
+    let fx: Vec<Fx> = []
+    update(mut s, .ImportGo, mut fx)
+    assert s.importer.running && fx.len() == 1
+    update(mut s, .Dismiss, mut fx)
+    assert s.overlay is .Import
+    update(mut s, .ImportStop, mut fx)
+    let first = match fx[1] { .Send { req, .. } => req is .StopImport, _ => false }
+    assert first && fx[2] is .Interrupt { .. }
+    on_reply(mut s, Reply { slot: 0, gen: 0, body: .Imported(Loaded { error: "Stopped.", stopped: true }) }, mut fx)
+    assert !s.importer.running && s.importer.error == "Stopped. Nothing was changed." && s.overlay is .Import
+    update(mut s, .Dismiss, mut fx)
+    assert s.overlay is .None
+}
+
+test "nothing imports into a read-only connection" {
+    let s = opened()
+    s.conns[0].profile.read_only = true
+    let fx: Vec<Fx> = []
+    update(mut s, .Import(true, ""), mut fx)
+    update(mut s, .ImportFile { path: "/x.csv", csv: true, table: "" }, mut fx)
+    assert fx.len() == 0 && s.overlay is .None
+    for what in [MenuOf.Conn, MenuOf.Export] { for e in s.menu_entries(what) { assert !(e.msg is .Import(_, _)) } }
+}

@@ -6,7 +6,11 @@ pub fn overlays(s: State, w: f32, h: f32, p: Pal, mut v: ui.View<Msg>) {
         .None => hints(s, w, h, p, mut v)
         .Form => form(s, w, h, p, mut v)
         .Palette { text, pick } => palette(s, text, pick, w, h, p, mut v)
-        .Menu(m) => menu(s, m, w, h, p, mut v)
+        .Menu(m) => {
+            // This one belongs to the import dialog, which stays in sight.
+            if m.what is .Into(_) { import_sheet(s, w, h, p, mut v) }
+            menu(s, m, w, h, p, mut v)
+        }
         .Confirm(k) => {
             sheet(mut v, 400.0, w, p) { mut v => confirm_card(k, p, mut v) }
         }
@@ -30,13 +34,14 @@ pub fn overlays(s: State, w: f32, h: f32, p: Pal, mut v: ui.View<Msg>) {
                 sheet(mut v, wide, w, p) { mut v => value_card(s, cols, col, locked, wide, h, p, mut v) }
             }
         }
+        .Import => import_sheet(s, w, h, p, mut v)
         .Shortcuts => keys_help(w, p, mut v)
     }
     toasts(s, w, h, p, mut v)
 }
 
 /// A dialog in the middle of a dimmed window.
-priv fn sheet(mut v: ui.View<Msg>, wide: f32, w: f32, p: Pal, body: |mut ui.View<Msg>| -> ()) {
+pub fn sheet(mut v: ui.View<Msg>, wide: f32, w: f32, p: Pal, body: |mut ui.View<Msg>| -> ()) {
     sheet_at(mut v, 92.0, wide, w, p, body)
 }
 
@@ -56,11 +61,11 @@ priv fn sheet_at(mut v: ui.View<Msg>, top: f32, wide: f32, w: f32, p: Pal, body:
     }
 }
 
-priv fn buttons(mut v: ui.View<Msg>, body: |mut ui.View<Msg>| -> ()) {
+pub fn buttons(mut v: ui.View<Msg>, body: |mut ui.View<Msg>| -> ()) {
     v.row("buttons", ui.Box { justify: .End, align: .Center, gap: 8.0, pad: ui.Insets { left: 0.0, top: 6.0, right: 0.0, bottom: 0.0 } }) { mut v => body(mut v) }
 }
 
-priv fn labeled(mut v: ui.View<Msg>, key: str, label: str, p: Pal, body: |mut ui.View<Msg>| -> ()) {
+pub fn labeled(mut v: ui.View<Msg>, key: str, label: str, p: Pal, body: |mut ui.View<Msg>| -> ()) {
     v.row(key, ui.Box { align: .Center, gap: 12.0 }) { mut v =>
         let st = v.style(ui.Style { font: ui.Font.aligned(12.5, ui.FACE_REGULAR, .Right), color: .Some(p.dim) })
         v.text_box("l", label, .Fixed(72.0), .Fixed(18.0), st)
@@ -68,7 +73,7 @@ priv fn labeled(mut v: ui.View<Msg>, key: str, label: str, p: Pal, body: |mut ui
     }
 }
 
-priv fn check(mut v: ui.View<Msg>, key: str, label: str, on: bool, p: Pal, move msg: Msg) {
+pub fn check(mut v: ui.View<Msg>, key: str, label: str, on: bool, p: Pal, move msg: Msg) {
     let row = v.style(ui.Style { radius: 5.0 })
     v.row(key, ui.Box { w: .Hug, h: .Fixed(24.0), align: .Center, gap: 7.0, style: row }) { mut v =>
         v.on_click(move msg)

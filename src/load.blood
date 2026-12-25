@@ -1,0 +1,260 @@
+/// Bringing a CSV file or an SQL script into a database, on a connection's own thread.
+namespace vein
+
+/// Files are read whole, so there is a limit.
+pub const IMPORT_MAX: u64 = 1_000_000_000
+
+/// What a file turned out to hold. Nothing has been written yet.
+pub struct Found {
+    pub path: str = ""
+    pub csv: bool = false
+    pub size: u64 = 0
+    pub error: str = ""
+    // CSV
+    pub sep: u8 = 44
+    pub header: bool = false
+    /// The first records, the header included.
+    pub sample: Vec<Vec<Option<str>>> = []
+    /// Records in the file, the header included.
+    pub records: u64 = 0
+    /// What each column holds from the second record on.
+    pub guesses: Vec<Guess> = []
+    // SQL
+    pub plan: ScriptPlan = ScriptPlan {}
+}
+
+pub struct Job {
+    pub path: str
+    pub csv: bool = false
+    /// The size of the file when it was looked at.
+    pub size: u64 = 0
+    pub schema: str = ""
+    // CSV
+    pub table: str = ""
+    pub create: bool = false
+    pub cols: Vec<ColumnInfo> = []
+    /// For each of `cols`, the column of the file it is filled from.
+    pub from: Vec<u64> = []
+    pub sep: u8 = 44
+    pub header: bool = false
+    pub nulls: bool = true
+    // SQL
+    pub whole: bool = true
+}
+
+/// Rows or statements that went in. With an error, `kept` says whether they are still there.
+pub struct Loaded { pub done: u64 = 0, pub error: str = "", pub kept: bool = false, pub stopped: bool = false }
+
+priv fn bom(b: [u8]) -> u64 { if b.len() > 2 && b[0] == 0xEF && b[1] == 0xBB && b[2] == 0xBF { 3 } else { 0 } }
+
+/// Reads the file, or says why it can't be used.
+priv fn import_bytes(path: str) -> Vec<u8> needs { DbSys } fails { DbError } {
+    let st = std.sys.Fs.stat(path) catch { _ => fail DbError { message: "Couldn't open the file." } }
+    if st.len > IMPORT_MAX { fail DbError { message: "This file is larger than 1 GB, which is too much for Vein. Use the database's own command line tool." } }
+    std.sys.Fs.read(path) catch { _ => fail DbError { message: "Couldn't read the file." } }
+}
+
+pub fn look_at(path: str, csv: bool, engine: Engine) -> Found needs { DbSys } {
+    let out = Found { path: path.clone(), csv }
+    let b = import_bytes(path) catch { e => { out.error = e.message.clone(); return out } }
+    out.size = b.len()
+    // Anything else would be stored wrong without a word.
+    let text = try { let _ = std.bytes.to_str(b)?; true } catch { _ => false }
+    if !text {
+        out.error = if csv { "This file isn't UTF-8 text. Save it as \"CSV UTF-8\" and try again." } else { "This file isn't UTF-8 text. If it's a dump with binary data, make it with mysqldump's --hex-blob option." }
+        return out
+    }
+    let from = bom(b)
+    if !csv { out.plan = plan_script(b, from, engine); out.error = out.plan.problem.clone(); return out }
+    out.sep = csv_sep(b, from)
+    let at = from
+    loop {
+        csv_skip(b, mut at)
+        if at >= b.len() { break }
+        let start = at
+        let row = csv_row(b, mut at, out.sep)
+        if out.records == 0 { out.header = looks_like_header(row); out.guesses = [Guess.Empty for _ in row] }
+        else {
+            if row.len() != out.guesses.len() {
+                out.error = "Line ${line_at(b, 0, start) + 1} has ${row.len()} ${if row.len() == 1 { "value" } else { "values" }}, but the first line has ${out.guesses.len()}."
+                return out
+            }
+            for i in 0..row.len() { out.guesses[i] = out.guesses[i].wider(guess(row[i])) }
+        }
+        out.records += 1
+        if out.sample.len() < 6 { out.sample.push(move row) }
+    }
+    if out.records == 0 { out.error = "This file is empty." }
+    out
+}
+
+/// Runs `sql`, or returns the error.
+priv fn quick(mut s: Session, sql: str) -> str needs { DbSys } { s.run(sql, 1).error.clone() }
+
+/// Runs the job. `tell` hears how many bytes are done, and returns true to stop.
+pub fn import_run(mut s: Session, j: Job, tell: |u64| -> bool) -> Loaded needs { DbSys } {
+    let b = import_bytes(j.path) catch { e => return Loaded { error: e.message.clone() } }
+    if b.len() != j.size { return Loaded { error: "The file has changed. Choose it again." } }
+    // Fails when a query tab left its own transaction open, which this must not end.
+    let open = quick(mut s, "BEGIN")
+    if !open.is_empty() { return Loaded { error: if s.engine is .Sqlite && open.contains("within a transaction") { "A transaction is still open on this connection. Commit it or roll it back first." } else { open } } }
+    let _ = quick(mut s, "ROLLBACK")
+    if j.csv { import_csv(mut s, j, b, tell) } else { import_sql(mut s, j, b, tell) }
+}
+
+/// The CREATE TABLE for a new table.
+pub fn create_sql(j: Job, engine: Engine) -> str {
+    let cols = ["  ${quote_ident(c.name, engine)} ${c.ty}" for c in j.cols]
+    "CREATE TABLE ${table_ref(j.schema, j.table, engine)} (\n${std.text.join(cols, ",\n")}\n)"
+}
+
+priv fn row_sql(row: Vec<Option<str>>, j: Job, engine: Engine) -> str {
+    let cells: Vec<str> = []
+    for i in 0..j.cols.len() { cells.push(cell_sql(if j.from[i] < row.len() { row[j.from[i]].clone() } else { .None }, j.cols[i], j.nulls, engine)) }
+    "(${std.text.join(cells, ", ")})"
+}
+
+/// PostgreSQL doesn't notice ids that were filled in, and would hand them out again. This moves the
+/// counter of each such column past the largest one. Never backwards.
+priv fn move_counters(mut s: Session, j: Job) needs { DbSys } {
+    for c in j.cols {
+        if c.extra != "identity" && !(c.default ?? "").starts_with("nextval(") { continue }
+        let t = table_ref(j.schema, j.table, .Postgres)
+        let _ = quick(mut s, "SELECT setval(q.s, q.m) FROM (SELECT pg_get_serial_sequence(${quote_text(t, .Postgres)}, ${quote_text(c.name, .Postgres)})::regclass AS s, (SELECT max(${quote_ident(c.name, .Postgres)})::bigint FROM $t) AS m) q WHERE q.m > coalesce(pg_sequence_last_value(q.s), 0)")
+    }
+}
+
+priv fn import_csv(mut s: Session, j: Job, b: Vec<u8>, tell: |u64| -> bool) -> Loaded needs { DbSys } {
+    let e = s.engine
+    let out = Loaded {}
+    let undoes = true
+    if e is .Mysql {
+        // Without strict mode, MySQL cuts values to fit and says nothing.
+        let _ = quick(mut s, "SET SESSION sql_mode = CONCAT(@@sql_mode, ',STRICT_ALL_TABLES')")
+        // CREATE TABLE can't be part of a transaction here, so a failure drops the new table again.
+        if j.create { out.error = quick(mut s, create_sql(j, e)); if !out.error.is_empty() { return out } }
+        let r = s.run("SELECT engine FROM information_schema.tables WHERE table_schema = ${quote_text(j.schema, e)} AND table_name = ${quote_text(j.table, e)}", 1)
+        undoes = std.text.ascii_lower_str(r.cell(0, 0)) != "myisam"
+    }
+    out.error = quick(mut s, "BEGIN")
+    if out.error.is_empty() && j.create && !(e is .Mysql) { out.error = quick(mut s, create_sql(j, e)) }
+    let names = std.text.join([quote_ident(c.name, e) for c in j.cols], ", ")
+    // Someone who fills in an identity column means it.
+    let own = if e is .Postgres { " OVERRIDING SYSTEM VALUE" } else { "" }
+    let head = "INSERT INTO ${table_ref(j.schema, j.table, e)} ($names)$own VALUES "
+    let at = bom(b)
+    if j.header { csv_skip(b, mut at); let _ = csv_row(b, mut at, j.sep) }
+    // The line `seen` is on.
+    let seen = 0u64
+    let row_line = 1u64
+    while out.error.is_empty() {
+        let rows: Vec<str> = []
+        let lines: Vec<u64> = []
+        let size = 0u64
+        while rows.len() < BATCH_ROWS && size < BATCH_BYTES {
+            csv_skip(b, mut at)
+            if at >= b.len() { break }
+            row_line += line_at(b, seen, at)
+            seen = at
+            let text = row_sql(csv_row(b, mut at, j.sep), j, e)
+            size += text.len()
+            rows.push(move text)
+            lines.push(row_line)
+        }
+        if rows.len() == 0 { break }
+        out.error = quick(mut s, "SAVEPOINT vein_batch")
+        if !out.error.is_empty() { break }
+        let bad = quick(mut s, "$head${std.text.join(rows, ", ")}")
+        out.stopped = tell(at)
+        if !bad.is_empty() {
+            out.error = bad.clone()
+            if out.stopped || s.dead() { break }
+            // One at a time, to find the line. A row that only failed as part of the batch stays.
+            if !quick(mut s, "ROLLBACK TO SAVEPOINT vein_batch").is_empty() { break }
+            for i in 0..rows.len() {
+                let one = quick(mut s, "$head${rows[i]}")
+                if !one.is_empty() { out.error = "Line ${lines[i]}: $one"; break }
+                if i + 1 == rows.len() { out.error = "" }
+            }
+            if !out.error.is_empty() { break }
+        }
+        out.done += rows.len()
+        if out.stopped { out.error = "Stopped."; break }
+        let _ = quick(mut s, "RELEASE SAVEPOINT vein_batch")
+    }
+    if out.error.is_empty() { out.error = quick(mut s, "COMMIT") }
+    if out.error.is_empty() { if e is .Postgres { move_counters(mut s, j) }; return out }
+    let _ = quick(mut s, "ROLLBACK")
+    if e is .Mysql && j.create { let _ = quick(mut s, "DROP TABLE ${table_ref(j.schema, j.table, e)}") }
+    out.kept = !undoes && !j.create
+    out
+}
+
+/// A COPY cell as a literal. PostgreSQL turns it into the column's type, as COPY does.
+priv fn copy_sql(cell: Option<str>) -> str {
+    let .Some(x) = cell else { return "NULL" }
+    // The dump decides how plain strings treat backslashes, so spell it out.
+    if x.contains("\\") { "E'${x.replace("\\", "\\\\").replace("'", "''")}'" } else { quote_text(x, .Postgres) }
+}
+
+priv fn import_sql(mut s: Session, j: Job, b: Vec<u8>, tell: |u64| -> bool) -> Loaded needs { DbSys } {
+    let e = s.engine
+    let out = Loaded { kept: !j.whole }
+    // A dump may switch this off for itself.
+    let keys = if e is .Sqlite { s.run("PRAGMA foreign_keys", 1).cell(0, 0) } else { "" }
+    if j.whole { out.error = quick(mut s, "BEGIN") }
+    let sc = Script { at: bom(b) }
+    let seen = 0u64
+    let here = 1u64
+    while out.error.is_empty() {
+        let .Some(p) = sc.next(b, e) else { break }
+        if p.kind is .Command { continue }
+        here += line_at(b, seen, p.from)
+        seen = p.from
+        let sql = std.text.from_utf8_lossy(b[p.from..p.to])
+        if p.kind is .Copy {
+            let head = "INSERT INTO ${copy_target(sql) ?? ""} OVERRIDING SYSTEM VALUE VALUES "
+            let at = p.rows_from
+            while at < p.rows_to && out.error.is_empty() {
+                let rows: Vec<str> = []
+                let size = 0u64
+                let first = at
+                while at < p.rows_to && rows.len() < BATCH_ROWS && size < BATCH_BYTES {
+                    let to = line_stop(b, at)
+                    let row = "(${std.text.join([copy_sql(c) for c in copy_cells(b[at..to])], ", ")})"
+                    size += row.len()
+                    rows.push(move row)
+                    at = to + 1
+                }
+                let bad = quick(mut s, "$head${std.text.join(rows, ", ")}")
+                out.stopped = tell(at)
+                if !bad.is_empty() { let l = here + line_at(b, p.from, first); out.error = "Lines $l to ${l + rows.len() - 1}: $bad" }
+                else if out.stopped { out.error = "Stopped." }
+            }
+        } else {
+            let bad = quick(mut s, sql)
+            out.stopped = tell(p.to)
+            if !bad.is_empty() { out.error = "Line $here: $bad" } else if out.stopped { out.error = "Stopped." }
+        }
+        if out.error.is_empty() { out.done += 1 }
+    }
+    if out.error.is_empty() && j.whole { out.error = quick(mut s, "COMMIT") }
+    // Also ends a transaction the script opened and never finished.
+    if !out.error.is_empty() || !j.whole { let _ = quick(mut s, "ROLLBACK") }
+    if e is .Sqlite && !keys.is_empty() { let _ = quick(mut s, "PRAGMA foreign_keys = $keys") }
+    if out.done == 0 { out.kept = false }
+    out
+}
+
+/// Imports on a connection of its own when there is a server, so that nothing a script sets, and no
+/// transaction of a query tab, gets in the way of the other. SQLite has the one connection.
+pub fn import_apart(mut s: Session, p: Profile, password: str, j: Job, began: |CancelKey| -> (), tell: |u64| -> bool) -> Loaded needs { DbSys } {
+    if p.read_only { return Loaded { error: "This connection is read-only." } }
+    if p.engine is .Sqlite { return import_run(mut s, j, tell) }
+    let own = session_open(p, password, false) catch { e => return Loaded { error: e.message.clone() } }
+    began(own.cancel_key())
+    let bad = try { use_schema(mut own, j.schema)?; "" } catch { e => e.message.clone() }
+    let r = if bad.is_empty() { import_run(mut own, j, tell) } else { Loaded { error: bad } }
+    session_close(move own)
+    r
+}
