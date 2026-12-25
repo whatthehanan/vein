@@ -11,6 +11,56 @@ priv fn live_profile(var: str, engine: Engine) -> Option<(Profile, str)> needs {
     .Some((Profile { engine, host: f[0].clone(), port: f[1].clone(), user: f[2].clone(), database: f[4].clone() }, f[3].clone()))
 }
 
+/// What only PostgreSQL has: every kind of value, the full DDL, and results too large to hold.
+priv fn check_pg(p: Profile, password: str) needs { DbSys } fails { DbError } {
+    let s = session_open(p, password, false)?
+    defer session_close(move s)
+    for sql in [
+        "drop schema if exists vein_x cascade", "create schema vein_x", "create type vein_x.mood as enum ('happy', 'sad')"
+        "create table vein_x.lines (order_id int, line int, primary key (order_id, line))", "insert into vein_x.lines values (1, 1)"
+        "create table vein_x.\"All Kinds\" (id int generated always as identity primary key, b bool, j json, jb jsonb, a int[], m vein_x.mood, u uuid, tz timestamptz, i interval, y bytea, n numeric(20,6), f float8, c money, \"Mixed Case\" text unique, g int generated always as (1 + 1) stored, o int, l int, check (n > 0), foreign key (o, l) references vein_x.lines (order_id, line) on delete cascade)"
+        "create index some_n on vein_x.\"All Kinds\" (n) where n > 3", "create materialized view vein_x.mv as select id, n from vein_x.\"All Kinds\"", "create view vein_x.v as select id from vein_x.\"All Kinds\""
+    ] { let _ = must(mut s, sql)? }
+    let cat = load_catalog(mut s, "vein_x")?
+    expect(cat.schema == "vein_x" && cat.columns.find_index({ c => c.table == "mv" && c.columns.len() == 2 }) is .Some(_), "catalog")?
+    let d = describe(mut s, "vein_x", "All Kinds")?
+    for part in ["id integer GENERATED ALWAYS AS IDENTITY", "ON DELETE CASCADE", "FOREIGN KEY (o, l)", "UNIQUE (\"Mixed Case\")", "CHECK (n > 0::numeric)", "STORED", "CREATE INDEX some_n"] { expect(d.ddl.contains(part), "ddl without $part in ${d.ddl}:")? }
+    expect(describe(mut s, "vein_x", "v")?.ddl.starts_with("CREATE VIEW") && describe(mut s, "vein_x", "mv")?.ddl.starts_with("CREATE MATERIALIZED VIEW"), "view ddl")?
+    // The DDL has to be something the server accepts back.
+    let _ = must(mut s, "drop table vein_x.\"All Kinds\" cascade")?
+    for part in d.ddl.split(";") { if !part.trim().is_empty() { let _ = must(mut s, part)? } }
+    // Every kind of value goes in through the grid, comes back the same, and can be filtered on.
+    let values = [("b", "true"), ("j", "{\"a\": 1}"), ("jb", "{\"b\": [1, 2]}"), ("a", "{1,2}"), ("m", "happy"), ("u", "56b70f5f-4831-4e50-914c-114340957f08"), ("tz", "2026-01-02 03:04:05.123456+00"), ("i", "1 day 02:00:00"), ("y", "\\xdeadbeef"), ("n", "12.500000"), ("f", "-1.5e-07"), ("c", "$$3.50"), ("Mixed Case", "it's \\ é")]
+    let _ = must(mut s, "set time zone 'UTC'")?
+    let info = describe(mut s, "vein_x", "All Kinds")?
+    let g = Grid.of(must(mut s, page_sql(info, [], Sort {}, 0, 500, .Postgres))?, [])
+    g.add_row(.None, info)
+    for i in 0..g.set.cols.len() { for v in values { if g.set.cols[i].name == v.0 { g.set_value(0, i, .Some(v.1.clone())) } } }
+    for r in run_atomic(mut s, g.changes(info, .Postgres)) { expect(!r.is_err(), "insert: ${r.error}")? }
+    for v in values {
+        for op in [Op.Is, Op.Contains] {
+            let got = must(mut s, page_sql(info, [Filter { col: v.0.clone(), op, value: v.1.clone() }], Sort {}, 0, 500, .Postgres))?
+            let at = got.cols.find_index({ c => c.name == v.0 }) ?? 0
+            expect(got.rows.len() == 1 && got.cell(0, at) == v.1, "${v.0} as ${v.1}, got ${got.cell(0, at)}:")?
+        }
+    }
+    // Large results stop at the limit, but every row is still computed.
+    let _ = must(mut s, "create sequence vein_x.seen")?
+    let big = s.ask("select nextval('vein_x.seen') from generate_series(1, 20000)", 10)
+    expect(big.error.is_empty() && big.rows.len() == 10 && big.truncated, "large result ${big.error}")?
+    expect(first_cell(mut s, "select last_value from vein_x.seen") == "20000", "every row runs")?
+    expect(s.ask("select g into vein_x.copy from generate_series(1, 20000) g", 10).error.is_empty(), "select into")?
+    expect(s.ask("select 1 / (g - 15000) from generate_series(1, 20000) g", 10).error.contains("division by zero"), "late error")?
+    expect(s.ask("select nope", 10).error.contains("nope") && s.ask("select 1", 10).cell(0, 0) == "1", "after an error")?
+    // In a person's own transaction nothing extra is started or ended.
+    let _ = must(mut s, "begin")?
+    expect(s.ask("select * from generate_series(1, 20000)", 10).rows.len() == 10, "in a transaction")?
+    expect(s.pg[0].tx_status() is .InTx, "transaction left open")?
+    let _ = must(mut s, "rollback")?
+    expect(s.ask("copy vein_x.lines to stdout", 10).is_err() && !s.dead(), "copy")?
+    let _ = must(mut s, "drop schema vein_x cascade")?
+}
+
 /// Fails instead of trapping, so the session is still closed.
 priv fn expect(ok: bool, what: str) fails { DbError } {
     if !ok { fail DbError { message: "$what failed" } }
@@ -68,7 +118,12 @@ test "live: mysql" {
 
 test "live: postgres" {
     provide { LiveSys } {
-        if live_profile("VEIN_TEST_PG", .Postgres) is .Some((p, pw)) { check_engine(p, pw, false)? }
+        if live_profile("VEIN_TEST_PG", .Postgres) is .Some((p, pw)) {
+            check_engine(p, pw, false)?
+            check_pg(p, pw)?
+            let refused = try { let s = session_open(p, "wrong", false)?; session_close(move s); "" } catch { e => e.message.clone() }
+            assert refused.contains("password authentication failed")
+        }
     }
 }
 

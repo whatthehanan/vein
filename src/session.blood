@@ -93,6 +93,11 @@ priv fn pg_type(oid: u32) -> (str, Kind) {
         700 => ("float4", .Number), 701 => ("float8", .Number), 1700 => ("numeric", .Number)
         1082 => ("date", .Time), 1083 => ("time", .Time), 1114 => ("timestamp", .Time), 1184 => ("timestamptz", .Time)
         1042 => ("char", .Text), 1043 => ("varchar", .Text), 2950 => ("uuid", .Text), 1186 => ("interval", .Text)
+        790 => ("money", .Text), 142 => ("xml", .Text), 869 => ("inet", .Text), 650 => ("cidr", .Text), 829 => ("macaddr", .Text)
+        1560 => ("bit", .Text), 1562 => ("varbit", .Text), 600 => ("point", .Text), 1266 => ("timetz", .Time), 3614 => ("tsvector", .Text)
+        1000 => ("bool[]", .Text), 1005 => ("int2[]", .Text), 1007 => ("int4[]", .Text), 1016 => ("int8[]", .Text), 1009 => ("text[]", .Text)
+        1015 => ("varchar[]", .Text), 1021 => ("float4[]", .Text), 1022 => ("float8[]", .Text), 1231 => ("numeric[]", .Text), 2951 => ("uuid[]", .Text), 3807 => ("jsonb[]", .Text)
+        3904 => ("int4range", .Text), 3926 => ("int8range", .Text), 3906 => ("numrange", .Text), 3908 => ("tsrange", .Text), 3910 => ("tstzrange", .Text), 3912 => ("daterange", .Text)
         _ => ("", .Text)
     }
 }
@@ -131,6 +136,40 @@ priv fn pg_run(mut c: pg.Conn, sql: str, limit: u64) -> ResultSet needs { DbSys 
     if bad is .Some(e) { out.error = e.message.clone() }
     out.elapsed_us = (std.sys.Clock.now() - t0) / 1000
     out
+}
+
+/// Runs a query a person typed. The driver holds a whole result in memory, so on PostgreSQL one that
+/// looks larger than `limit` goes through a cursor. The rest still runs, but isn't sent.
+pub fn Session.ask(mut s: Session, sql: str, limit: u64) -> ResultSet needs { DbSys } {
+    if !(s.engine is .Postgres) { return s.run(sql, limit) }
+    let w = first_word(sql, .Postgres)
+    if w == "copy" {
+        let low = std.text.ascii_lower_str(sql)
+        if low.contains("stdin") || low.contains("stdout") { return ResultSet.failed(sql, "COPY can't read from or write to Vein. Use Export, or psql.") }
+    }
+    // Inside someone's own transaction, a cursor that fails would abort it.
+    if !(w == "select" || w == "with" || w == "table" || w == "values") || !(s.pg[0].tx_status() is .Idle) { return s.run(sql, limit) }
+    if pg_guess(s.run("EXPLAIN $sql", 1).cell(0, 0)) <= limit { return s.run(sql, limit) }
+    let t0 = std.sys.Clock.now()
+    let _ = s.run("BEGIN", 1)
+    // Not everything can have a cursor, such as SELECT INTO. Nothing has run yet when that shows.
+    if s.run("DECLARE vein_rows NO SCROLL CURSOR FOR $sql", 1).is_err() { let _ = s.run("ROLLBACK", 1); return s.run(sql, limit) }
+    let r = s.run("FETCH FORWARD ${limit + 1} FROM vein_rows", limit)
+    if !r.is_err() { let rest = s.run("MOVE FORWARD ALL FROM vein_rows", 1); r.error = rest.error.clone() }
+    let end = s.run(if r.is_err() { "ROLLBACK" } else { "COMMIT" }, 1)
+    if !r.is_err() { r.error = end.error.clone() }
+    r.sql = sql.clone()
+    r.elapsed_us = (std.sys.Clock.now() - t0) / 1000
+    r
+}
+
+/// The row count in the first line of a plan, or 0.
+pub fn pg_guess(plan: str) -> u64 {
+    let at = plan.find(" rows=") catch { _ => return 0 }
+    let i = at + 6
+    let from = i
+    while i < plan.len() && plan.byte(i) >= '0' && plan.byte(i) <= '9' { i += 1 }
+    std.num.parse_u64(slice_text(plan, from, i)) ?? 0
 }
 
 pub fn Session.run(mut s: Session, sql: str, limit: u64) -> ResultSet needs { DbSys } {
@@ -210,7 +249,8 @@ pub fn load_catalog(mut s: Session, schema: str) -> Catalog needs { DbSys } fail
     let columns = match e {
         .Sqlite => "select m.name, p.name from sqlite_master m join pragma_table_info(m.name) p where m.type in ('table','view') order by lower(m.name), p.cid"
         .Mysql => "select table_name, column_name from information_schema.columns where table_schema = $here order by table_name, ordinal_position"
-        .Postgres => "select table_name, column_name from information_schema.columns where table_schema = $here order by table_name, ordinal_position"
+        // Unlike information_schema, this has materialized views.
+        .Postgres => "select c.relname, a.attname from pg_attribute a join pg_class c on c.oid = a.attrelid join pg_namespace n on n.oid = c.relnamespace where n.nspname = $here and c.relkind in ('r','p','v','m','f') and not c.relispartition and a.attnum > 0 and not a.attisdropped order by c.relname, a.attnum"
     }
     // Only autocomplete needs these, so a broken view must not stop the sidebar from loading.
     let c = s.run(columns, 50000)
@@ -232,7 +272,7 @@ pub fn describe(mut s: Session, schema: str, table: str) -> TableInfo needs { Db
     let cols = match e {
         .Sqlite => "select name, type, case when \"notnull\" or (pk = 1 and lower(type) = 'integer' and (select max(pk) from pragma_table_info($t)) = 1) then 'NO' else 'YES' end, dflt_value, pk, case when hidden in (2,3) then 'generated' else '' end from pragma_table_xinfo($t) where hidden <> 1"
         .Mysql => "select column_name, column_type, is_nullable, column_default, column_key = 'PRI', extra from information_schema.columns where table_schema = $sc and table_name = $t order by ordinal_position"
-        .Postgres => "select a.attname, format_type(a.atttypid, a.atttypmod), case when a.attnotnull then 'NO' else 'YES' end, pg_get_expr(d.adbin, d.adrelid), case when i.indrelid is null then 0 else 1 end, case when a.attgenerated <> '' then 'generated' when a.attidentity <> '' then 'identity' else '' end from pg_attribute a join pg_class c on c.oid = a.attrelid join pg_namespace n on n.oid = c.relnamespace left join pg_attrdef d on d.adrelid = a.attrelid and d.adnum = a.attnum left join pg_index i on i.indrelid = c.oid and i.indisprimary and a.attnum = any(i.indkey) where n.nspname = $sc and c.relname = $t and a.attnum > 0 and not a.attisdropped order by a.attnum"
+        .Postgres => "select a.attname, format_type(a.atttypid, a.atttypmod), case when a.attnotnull then 'NO' else 'YES' end, pg_get_expr(d.adbin, d.adrelid), case when i.indrelid is null then 0 else 1 end, case when a.attgenerated <> '' then 'generated' when a.attidentity <> '' then 'identity' else '' end from pg_attribute a join pg_class c on c.oid = a.attrelid join pg_namespace n on n.oid = c.relnamespace left join pg_attrdef d on d.adrelid = a.attrelid and d.adnum = a.attnum left join pg_index i on i.indrelid = c.oid and i.indisprimary and a.attnum = any((i.indkey::int2[])[0:i.indnkeyatts - 1]) where n.nspname = $sc and c.relname = $t and a.attnum > 0 and not a.attisdropped order by a.attnum"
     }
     let r = must(mut s, cols)?
     for i in 0..r.rows.len() {
@@ -264,7 +304,7 @@ pub fn describe(mut s: Session, schema: str, table: str) -> TableInfo needs { Db
     info.ddl = match e {
         .Sqlite => roomy(first_cell(mut s, "select group_concat(sql, ';' || char(10) || char(10)) || ';' from (select sql from sqlite_master where tbl_name = $t and sql is not null order by type = 'index', type = 'trigger')"))
         .Mysql => "${s.run("show create table ${table_ref(schema, table, e)}", 1).cell(0, 1)};"
-        .Postgres => pg_ddl(info)
+        .Postgres => pg_ddl(mut s, schema, table)
     }
     info
 }
@@ -291,22 +331,27 @@ pub fn roomy(sql: str) -> str {
     out
 }
 
-/// PostgreSQL has no SHOW CREATE TABLE, so this rebuilds the essentials.
-priv fn pg_ddl(t: TableInfo) -> str {
-    let out = "CREATE TABLE ${table_ref(t.schema, t.name, .Postgres)} ("
-    let keys: Vec<str> = []
-    let first = true
-    for c in t.columns {
-        out.push(if first { "\n  " } else { ",\n  " })
-        first = false
-        out.push("${quote_ident(c.name, .Postgres)} ${c.ty}")
-        if !c.nullable { out.push(" NOT NULL") }
-        if c.default is .Some(d) { out.push(if c.extra == "generated" { " GENERATED ALWAYS AS ($d) STORED" } else { " DEFAULT $d" }) }
-        if !c.fk_table.is_empty() { out.push(" REFERENCES ${quote_ident(c.fk_table, .Postgres)}(${quote_ident(c.fk_column, .Postgres)})") }
-        if c.pk { keys.push(quote_ident(c.name, .Postgres)) }
+/// PostgreSQL has no SHOW CREATE TABLE, so this puts one together from what the server knows.
+priv fn pg_ddl(mut s: Session, schema: str, table: str) -> str needs { DbSys } {
+    let e = Engine.Postgres
+    let name = table_ref(schema, table, e)
+    let me = "c.relname = ${quote_text(table, e)} and c.relnamespace = (select oid from pg_namespace where nspname = ${quote_text(schema, e)})"
+    let head = s.run("select c.relkind, pg_get_viewdef(c.oid, true), pg_get_partkeydef(c.oid) from pg_class c where $me and c.relkind in ('r','p','v','m','f')", 1)
+    let kind = head.cell(0, 0)
+    let out = ""
+    if kind == "v" || kind == "m" {
+        out = "CREATE ${if kind == "m" { "MATERIALIZED VIEW" } else { "VIEW" }} $name AS\n${head.cell(0, 1)}"
+    } else {
+        let parts = s.run("select quote_ident(a.attname) || ' ' || format_type(a.atttypid, a.atttypmod) || case when a.attidentity = 'a' then ' GENERATED ALWAYS AS IDENTITY' when a.attidentity = 'd' then ' GENERATED BY DEFAULT AS IDENTITY' when a.attgenerated <> '' then ' GENERATED ALWAYS AS (' || pg_get_expr(d.adbin, d.adrelid) || ')' || case when a.attgenerated = 's' then ' STORED' else '' end when d.adbin is not null then ' DEFAULT ' || pg_get_expr(d.adbin, d.adrelid) else '' end || case when a.attnotnull and a.attidentity = '' then ' NOT NULL' else '' end from pg_attribute a join pg_class c on c.oid = a.attrelid left join pg_attrdef d on d.adrelid = a.attrelid and d.adnum = a.attnum where $me and a.attnum > 0 and not a.attisdropped order by a.attnum", 5000)
+        let rules = s.run("select 'CONSTRAINT ' || quote_ident(k.conname) || ' ' || pg_get_constraintdef(k.oid, true) from pg_constraint k join pg_class c on c.oid = k.conrelid where $me and k.contype in ('p','u','c','f','x') order by position(k.contype::text in 'puxcf'), k.conname", 5000)
+        let lines = [parts.cell(i, 0) for i in 0..parts.rows.len()]
+        for i in 0..rules.rows.len() { lines.push(rules.cell(i, 0)) }
+        let by = head.cell(0, 2)
+        out = "CREATE ${if kind == "f" { "FOREIGN TABLE" } else { "TABLE" }} $name (\n  ${std.text.join(lines, ",\n  ")}\n)${if by.is_empty() { "" } else { " PARTITION BY $by" }};"
     }
-    if keys.len() > 0 { out.push(",\n  PRIMARY KEY (${std.text.join(keys, ", ")})") }
-    out.push("\n);")
+    // The indexes behind a constraint come with it.
+    let idx = s.run("select pg_get_indexdef(i.indexrelid) from pg_index i join pg_class c on c.oid = i.indrelid where $me and not exists (select 1 from pg_constraint k where k.conindid = i.indexrelid and k.contype in ('p','u','x')) order by i.indexrelid", 5000)
+    for i in 0..idx.rows.len() { out.push("\n\n${idx.cell(i, 0)};") }
     out
 }
 

@@ -33,8 +33,10 @@ priv fn pattern(before: str, value: str, after: str, engine: Engine) -> str {
 pub fn Filter.sql(f: Filter, kind: Kind, engine: Engine) -> str {
     if f.op is .Raw { return if f.value.trim().is_empty() { "" } else { "(${f.value.trim()})" } }
     if f.col.is_empty() || (f.op.takes_value() && f.value.is_empty()) { return "" }
-    let c = quote_ident(f.col, engine)
-    let text = if engine is .Postgres { "CAST($c AS TEXT)" } else { c.clone() }
+    let name = quote_ident(f.col, engine)
+    let text = if engine is .Postgres { "CAST($name AS TEXT)" } else { name.clone() }
+    // PostgreSQL can't compare json, so compare what is shown.
+    let c = if engine is .Postgres && kind is .Json && f.op.takes_value() { text.clone() } else { name }
     let match_op = if engine is .Postgres { "ILIKE" } else { "LIKE" }
     let value = literal(.Some(f.value.clone()), if kind is .Number && !is_plain_number(f.value) { .Text } else { kind }, engine)
     match f.op {

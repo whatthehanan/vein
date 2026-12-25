@@ -89,7 +89,6 @@ Any client that can run a local (stdio) MCP server works. Give it this command:
 - One statement at a time, without a `;` inside text or a comment in front.
 - 100 rows unless more are asked for, and 1,000 at most. Long answers and long values are cut, and the answer says so.
 - A query is stopped after 30 seconds, or when the client cancels it. Calls run one after another.
-- PostgreSQL hasn't been tried against a real server yet.
 - Local clients only: there is no HTTP server.
 
 ## If something goes wrong

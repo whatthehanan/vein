@@ -112,7 +112,7 @@ pub fn run_all(mut s: Session, stmts: Vec<str>, limit: u64) -> Vec<ResultSet> ne
     let out: Vec<ResultSet> = []
     for sql in stmts {
         if s.dead() { out.push(ResultSet.failed(sql, "The connection was lost. Run it again to reconnect.")); break }
-        let r = s.run(sql, limit)
+        let r = s.ask(sql, limit)
         let stop = r.is_err()
         out.push(move r)
         if stop { break }
