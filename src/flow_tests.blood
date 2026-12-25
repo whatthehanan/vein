@@ -42,7 +42,7 @@ priv fn go(mut s: State, move m: Msg, boxes: Vec<std.sync.Channel<Req>>, replies
     rest(mut s, s.cur ?? 0, boxes, replies, pw)
 }
 
-enum Case { Edits, Stops(str), Refuses, StopsImport { path: str, size: u64 } }
+enum Case { Reshapes, Edits, Stops(str), Refuses, StopsImport { path: str, size: u64 } }
 
 /// Runs one case with every worker thread up, and returns what went wrong, or "".
 priv fn rig(case: Case, p: Profile, pw: str) -> str needs { DbSys, std.tasks.Tasks } {
@@ -53,7 +53,7 @@ priv fn rig(case: Case, p: Profile, pw: str) -> str needs { DbSys, std.tasks.Tas
     let said = scope {
         let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         for i in 0..SLOTS + 1 { tasks.push_linear(fork { slot_worker(i, boxes[i], sink) }) }
-        let result = match case { .Edits => edits(p, pw, replies, boxes), .Stops(slow) => stops(p, pw, slow, replies, boxes), .Refuses => refuses(p, pw, replies, boxes), .StopsImport { path, size } => stops_import(p, pw, path, size, replies, boxes) }
+        let result = match case { .Reshapes => reshapes(p, pw, replies, boxes), .Edits => edits(p, pw, replies, boxes), .Stops(slow) => stops(p, pw, slow, replies, boxes), .Refuses => refuses(p, pw, replies, boxes), .StopsImport { path, size } => stops_import(p, pw, path, size, replies, boxes) }
         for i in 0..SLOTS + 1 { std.sync.Channel.close(boxes[i]) }
         Vec.drain_with(move tasks) { move t => std.tasks.Task.join_ok(move t) }
         result
@@ -191,6 +191,45 @@ priv fn stops_import(p: Profile, pw: str, path: str, size: u64, replies: std.syn
     if n == "0" { "" } else { "left behind: $n ${s.conns[0].tabs[a].grids[0].set.error}" }
 }
 
+/// Changing a table from the Structure tab, while a query tab has a transaction of its own open.
+priv fn reshapes(p: Profile, pw: str, replies: std.sync.Channel<Reply>, boxes: Vec<std.sync.Channel<Req>>) -> str needs { SqliteSys } {
+    let s = State {}
+    s.saved.profiles = [p.clone()]
+    let lite = p.engine is .Sqlite
+    go(mut s, .OpenProfile(p.id.clone()), boxes, replies, pw)
+    go(mut s, .OpenText("DROP TABLE IF EXISTS vein_shape; CREATE TABLE vein_shape (id int primary key, a varchar(9)); INSERT INTO vein_shape VALUES (1, 'x'); DROP TABLE IF EXISTS vein_mine; CREATE TABLE vein_mine (n int);${if lite { "" } else { " BEGIN; INSERT INTO vein_mine VALUES (1);" }}"), boxes, replies, pw)
+    go(mut s, .Run(true), boxes, replies, pw)
+    if s.overlay is .Confirm(_) { go(mut s, .Yes, boxes, replies, pw) }
+    let q = s.conns[0].active
+    go(mut s, object_msg(s, 0, "vein_shape"), boxes, replies, pw)
+    let t = s.conns[0].active
+    for m in [Msg.ColEdit(1), .ColName("b"), .ColDefault("'d'"), .ColDone, .ColNew, .ColName("c"), .ColDone, .Commit] { go(mut s, m.clone(), boxes, replies, pw) }
+    if !(s.overlay is .Confirm(_)) || !s.conns[0].tabs[t].dirty() { return "nothing was asked: ${s.draft_note}" }
+    if s.conns[0].tabs[t].locked(false).is_empty() { return "rows can be edited meanwhile" }
+    go(mut s, .Yes, boxes, replies, pw)
+    if !lite {
+        // The transaction has read the table, so the change has to wait, and may not end it.
+        if !s.conns[0].tabs[t].error.contains("open transaction") || !s.conns[0].tabs[t].dirty() { return "not refused: ${s.conns[0].tabs[t].error}" }
+        go(mut s, .PickTab(q), boxes, replies, pw)
+        go(mut s, .OpenText("SELECT count(*) FROM vein_mine; ROLLBACK; SELECT count(*) FROM vein_mine"), boxes, replies, pw)
+        go(mut s, .Run(true), boxes, replies, pw)
+        let a = s.conns[0].tabs[s.conns[0].active].clone()
+        if (a.grids[0].value(0, 0) ?? "-") != "1" || (a.grids[a.at].value(0, 0) ?? "-") != "0" { return "the query tab's transaction was ended" }
+        go(mut s, .PickTab(t), boxes, replies, pw)
+        for m in [Msg.Commit, .Yes] { go(mut s, m.clone(), boxes, replies, pw) }
+    }
+    let tab = s.conns[0].tabs[t].clone()
+    if !tab.error.is_empty() { return "commit: ${tab.error}" }
+    if tab.dirty() || tab.info.columns.len() != 3 || tab.info.columns[1].name != "b" { return "the table didn't change" }
+    if (tab.grids[0].value(0, 1) ?? "-") != "x" { return "the rows weren't loaded again" }
+    // One that fails stays staged, with the reason.
+    for m in [Msg.ColEdit(2), .ColDefault("nonsense("), .ColDone, .Commit, .Yes] { go(mut s, m.clone(), boxes, replies, pw) }
+    if !s.conns[0].tabs[t].error.starts_with("Nothing was changed.") || !s.conns[0].tabs[t].dirty() { return "a failure went unnoticed" }
+    go(mut s, .Discard, boxes, replies, pw)
+    if s.conns[0].tabs[t].dirty() { return "discard" }
+    ""
+}
+
 priv fn mysql_profile() -> Option<(Profile, str)> needs { std.sys.Env } {
     if live_profile("VEIN_TEST_MYSQL", .Mysql) is .Some((p, pw)) { return .Some((Profile { id: "m", name: "M", ..p.clone() }, pw.clone())) }
     .None
@@ -294,6 +333,18 @@ test "flow: an import that is stopped leaves nothing" {
             let path = put_file("stop", text)
             let said = rig(.StopsImport { path: path.clone(), size: text.len() }, p, pw)
             std.sys.Fs.remove(path) catch { _ => {} }
+            assert said == ""
+        }
+    }
+}
+
+test "flow: changing a table's structure" {
+    provide { FlowSys, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let cases: Vec<(Profile, str)> = [(Profile { id: "s", name: "S", engine: .Sqlite, path: ":memory:" }, "")]
+        if mysql_profile() is .Some((p, pw)) { cases.push((p.clone(), pw.clone())) }
+        if pg_profile() is .Some((p, pw)) { cases.push((p.clone(), pw.clone())) }
+        for (p, pw) in cases {
+            let said = rig(.Reshapes, p, pw)
             assert said == ""
         }
     }

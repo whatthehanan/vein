@@ -24,6 +24,7 @@ fn focus_id(f: Focus) -> ui.Id {
         .Palette => root.child("palette").child("place").child("card").child("find").child("in").child("f")
         .FormFirst => card.child("fields").child("name").child("v").child("in").child("f")
         .Value => card.child("box").child("editor").child("text")
+        .Column => card.child("name").child("v").child("in").child("f")
         .SaveAs => card.child("name").child("f")
         .Search => app.child("side").child("in").child("top").child("find").child("f")
         .Filter(i) => tab.child("filters").index(i).child("val").child("in").child("f")

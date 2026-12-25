@@ -1,0 +1,313 @@
+/// Changing a table's columns and indexes: the staged changes, and the SQL that makes them. No I/O.
+namespace vein
+
+/// A column as it should become. `was` is its name in the database, or "" for a new one.
+@derive(Eq)
+pub struct ColDraft {
+    pub was: str = ""
+    pub name: str = ""
+    pub ty: str = ""
+    pub nullable: bool = true
+    /// The default as SQL, such as 0 or 'new', or "" for none.
+    pub default: str = ""
+    pub gone: bool = false
+}
+
+@derive(Eq)
+pub struct IndexDraft { pub was: bool = false, pub name: str = "", pub columns: str = "", pub unique: bool = false, pub gone: bool = false }
+
+pub struct Shape { pub cols: Vec<ColDraft> = [], pub indexes: Vec<IndexDraft> = [] }
+
+// ---- column definitions inside CREATE TABLE
+
+/// Where the parts of one column definition are. An empty span means there is no such part.
+pub struct ColDef {
+    pub name: str = ""
+    pub from: u64 = 0
+    pub to: u64 = 0
+    pub name_to: u64 = 0
+    pub ty: Span = Span { from: 0, to: 0 }
+    pub null: Span = Span { from: 0, to: 0 }
+    pub default: Span = Span { from: 0, to: 0 }
+    /// Just the expression after DEFAULT.
+    pub value: str = ""
+    /// CHARACTER SET and COLLATE, which only text can have.
+    pub text_only: Vec<Span> = []
+}
+
+priv fn plain_name(sql: str, t: Token) -> str {
+    let w = slice_text(sql, t.from, t.to)
+    let q = w.byte(0)
+    if w.len() < 2 || !(q == '"' || q == '`' || q == '[' || q == '\'') { return w }
+    let inner = slice_text(w, 1, w.len() - 1)
+    if q == '`' { inner.replace("``", "`") } else if q == '"' { inner.replace("\"\"", "\"") } else { inner }
+}
+
+/// The end of the bracket group that opens at token `i`, as the index after its last token.
+priv fn group_end(sql: str, toks: Vec<Token>, i: u64) -> u64 {
+    let depth = 0u64
+    let k = i
+    while k < toks.len() {
+        let w = slice_text(sql, toks[k].from, toks[k].to)
+        if w == "(" { depth += 1 }
+        if w == ")" { depth -= 1; if depth == 0 { return k + 1 } }
+        k += 1
+    }
+    k
+}
+
+/// The columns a CREATE TABLE defines, in order. Table constraints are left out.
+pub fn column_defs(ddl: str, engine: Engine) -> Vec<ColDef> {
+    let out: Vec<ColDef> = []
+    let all = lex(ddl, engine)
+    let toks = [t for t in all if !(t.kind is .Space | .Comment)]
+    let i = 0u64
+    while i < toks.len() && slice_text(ddl, toks[i].from, toks[i].to) != "(" { i += 1 }
+    if i >= toks.len() { return out }
+    let end = group_end(ddl, toks, i)
+    i += 1
+    while i + 1 < end {
+        // One entry, up to the comma after it.
+        let stop = i
+        while stop + 1 < end {
+            let w = slice_text(ddl, toks[stop].from, toks[stop].to)
+            if w == "(" { stop = group_end(ddl, toks, stop); continue }
+            if w == "," { break }
+            stop += 1
+        }
+        if stop > i {
+            let first = std.text.ascii_lower_str(slice_text(ddl, toks[i].from, toks[i].to))
+            let rule = first == "constraint" || first == "primary" || first == "unique" || first == "check" || first == "foreign" || first == "exclude"
+            // SHOW CREATE TABLE quotes every column, so anything bare is a key or a constraint.
+            if !rule && !(engine is .Mysql && !first.starts_with("`")) { out.push(one_def(ddl, toks, i, stop, all, engine)) }
+        }
+        i = stop + 1
+    }
+    out
+}
+
+priv fn one_def(ddl: str, toks: Vec<Token>, at: u64, stop: u64, all: Vec<Token>, engine: Engine) -> ColDef {
+    let d = ColDef { name: plain_name(ddl, toks[at]), from: toks[at].from, to: toks[stop - 1].to, name_to: toks[at].to }
+    // A trailing /*!80023 INVISIBLE */ is part of the definition, not a remark.
+    if engine is .Mysql { for t in all { if t.kind is .Comment && t.from >= d.to && (stop >= toks.len() || t.from < toks[stop].from) { d.to = t.to } } }
+    let i = at + 1
+    let typed = false
+    while i < stop {
+        let w = std.text.ascii_lower_str(slice_text(ddl, toks[i].from, toks[i].to))
+        let next = if i + 1 < stop { std.text.ascii_lower_str(slice_text(ddl, toks[i + 1].from, toks[i + 1].to)) } else { "" }
+        if w == "not" && next == "null" { d.null = Span { from: toks[i].from, to: toks[i + 1].to }; typed = true; i += 2; continue }
+        if w == "null" { d.null = Span { from: toks[i].from, to: toks[i].to }; typed = true; i += 1; continue }
+        if w == "default" {
+            let k = i + 1
+            if k < stop {
+                if next == "(" { k = group_end(ddl, toks, k) }
+                else {
+                    if next == "-" || next == "+" { k += 1 }
+                    k += 1
+                    // b'0' and _utf8mb4'x' are two tokens, and current_timestamp(6) has brackets.
+                    if k < stop && toks[k].from == toks[k - 1].to && toks[k].kind is .Text { k += 1 }
+                    if k < stop && slice_text(ddl, toks[k].from, toks[k].to) == "(" { k = group_end(ddl, toks, k) }
+                }
+            }
+            d.default = Span { from: toks[i].from, to: toks[k - 1].to }
+            if k > i + 1 { d.value = slice_text(ddl, toks[i + 1].from, toks[k - 1].to) }
+            typed = true
+            i = k
+            continue
+        }
+        if (w == "character" && next == "set") || w == "charset" || w == "collate" {
+            let k = std.num.min(if w == "character" { i + 3 } else { i + 2 }, stop)
+            d.text_only.push(Span { from: toks[i].from, to: toks[k - 1].to })
+            typed = true
+            i = k
+            continue
+        }
+        if w == "constraint" || w == "primary" || w == "unique" || w == "check" || w == "references" || w == "generated" || w == "as" || w == "auto_increment" || w == "comment" || w == "on" || w == "key" || w == "virtual" || w == "stored" || w == "invisible" || w == "not" || w == "autoincrement" { typed = true }
+        let k = if w == "(" { group_end(ddl, toks, i) } else { i + 1 }
+        if !typed { d.ty = Span { from: if d.ty.to == 0 { toks[i].from } else { d.ty.from }, to: toks[k - 1].to } }
+        // The words after these are names or text, never NOT NULL or DEFAULT.
+        if w == "constraint" || w == "comment" || w == "collate" { k += 1 }
+        i = k
+    }
+    d
+}
+
+/// A definition with some parts replaced and everything else as it was written.
+pub fn redefine(ddl: str, d: ColDef, name: str, was: ColDraft, now: ColDraft, engine: Engine) -> str {
+    let cuts: Vec<(u64, u64, str)> = []
+    let tail = ""
+    cuts.push((d.from, d.name_to, name.clone()))
+    if was.ty != now.ty {
+        if d.ty.to > 0 { cuts.push((d.ty.from, d.ty.to, now.ty.clone())) } else { cuts.push((d.name_to, d.name_to, " ${now.ty}")) }
+        if !(kind_of(now.ty) is .Text) { for x in d.text_only { if engine is .Mysql { cuts.push((x.from, x.to, "")) } } }
+    }
+    if was.nullable != now.nullable {
+        let text = if !now.nullable { "NOT NULL" } else if engine is .Mysql { "NULL" } else { "" }
+        if d.null.to > 0 { cuts.push((d.null.from, d.null.to, text)) } else if !text.is_empty() { tail.push(" $text") }
+    }
+    let empty = std.text.ascii_lower_str(d.value) == "null"
+    if was.default != now.default || (empty && !now.nullable) {
+        let text = if now.default.trim().is_empty() { "" } else { "DEFAULT ${now.default.trim()}" }
+        if d.default.to > 0 { cuts.push((d.default.from, d.default.to, text)) } else if !text.is_empty() { tail.push(" $text") }
+    }
+    cuts.sort_by(|a, b| a.0.cmp(b.0))
+    let out = ""
+    let at = d.from
+    for c in cuts { out.push(slice_text(ddl, at, c.0)); out.push(c.2); at = c.1 }
+    out.push(slice_text(ddl, at, d.to))
+    out.push(tail)
+    out
+}
+
+// ---- the staged changes
+
+/// The table as it is, ready to be changed.
+pub fn shape_of(info: TableInfo, engine: Engine) -> Shape {
+    let out = Shape {}
+    let defs = if engine is .Mysql { column_defs(info.ddl, engine) } else { [] }
+    for c in info.columns {
+        let value = c.default.clone() ?? ""
+        // The server's own listing doesn't say whether a default is text or an expression.
+        for d in defs { if d.name == c.name { value = if std.text.ascii_lower_str(d.value) == "null" { "" } else { d.value.clone() } } }
+        if is_filled_in(c) { value = "" }
+        out.cols.push(ColDraft { was: c.name.clone(), name: c.name.clone(), ty: c.ty.clone(), nullable: c.nullable, default: value })
+    }
+    for x in info.indexes { out.indexes.push(IndexDraft { was: true, name: x.name.clone(), columns: x.columns.clone(), unique: x.unique }) }
+    out
+}
+
+/// True for an index that belongs to a key and can only go with it.
+pub fn is_key_index(name: str, engine: Engine) -> bool {
+    match engine { .Sqlite => name.starts_with("sqlite_autoindex_"), .Mysql => name == "PRIMARY", .Postgres => false }
+}
+
+/// How many columns and indexes differ from the database.
+pub fn Shape.changes(s: Shape, info: TableInfo, engine: Engine) -> u64 {
+    let base = shape_of(info, engine)
+    let n = 0u64
+    for i in 0..s.cols.len() { if i >= base.cols.len() || s.cols[i] != base.cols[i] { n += 1 } }
+    for i in 0..s.indexes.len() { if i >= base.indexes.len() || s.indexes[i] != base.indexes[i] { n += 1 } }
+    n
+}
+
+/// What keeps the changes from being committed, or "".
+pub fn shape_problem(s: Shape, info: TableInfo, engine: Engine) -> str {
+    let left = 0u64
+    for i in 0..s.cols.len() {
+        let c = s.cols[i]
+        if c.gone { continue }
+        left += 1
+        if c.name.trim().is_empty() { return "Every column needs a name." }
+        if c.ty.trim().is_empty() && !(engine is .Sqlite) { return "Choose a type for ${c.name}." }
+        for j in 0..i { if !s.cols[j].gone && std.text.ascii_lower_str(s.cols[j].name) == std.text.ascii_lower_str(c.name) { return "Two columns are named ${c.name}." } }
+        for k in info.columns { if k.name == c.was && is_filled_in(k) && (k.ty != c.ty || !c.default.is_empty() || k.nullable != c.nullable) { return "${c.was} is computed by the database. It can only be renamed or dropped here." } }
+    }
+    if left == 0 { return "A table needs at least one column." }
+    for x in s.indexes { if !x.was && (x.name.trim().is_empty() || x.columns.trim().is_empty()) { return "An index needs a name and at least one column." } }
+    ""
+}
+
+/// The columns of an index as typed. Names are quoted, and anything else, such as lower(name), is kept.
+priv fn index_columns(text: str, s: Shape, engine: Engine) -> str {
+    let out: Vec<str> = []
+    for part in text.split(",") {
+        let p = part.trim().clone()
+        let known = false
+        for c in s.cols { if !c.gone && c.name == p { known = true } }
+        out.push(if known { quote_ident(p, engine) } else { p })
+    }
+    std.text.join(out, ", ")
+}
+
+priv fn new_column(c: ColDraft, engine: Engine) -> str {
+    let out = quote_ident(c.name.trim(), engine)
+    if !c.ty.trim().is_empty() { out.push(" ${c.ty.trim()}") }
+    if !c.nullable { out.push(" NOT NULL") }
+    if !c.default.trim().is_empty() { out.push(" DEFAULT ${c.default.trim()}") }
+    out
+}
+
+/// SQLite's own steps for a change it has no command for: a new table, filled from the old one, takes
+/// its place. Text such as CHECK and COLLATE stays, because only the changed words are replaced.
+priv fn rebuild(info: TableInfo, base: Shape, s: Shape) -> Vec<str> {
+    let e = Engine.Sqlite
+    let parts = split(info.ddl, e)
+    if parts.len() == 0 { return [] }
+    let create = slice_text(info.ddl, parts[0].from, parts[0].to)
+    let temp = quote_ident("vein_new_${info.name}", e)
+    let table = quote_ident(info.name, e)
+    let body = ""
+    let open = create.find("(") ?? 0
+    // The name can hold a bracket too.
+    for t in lex(create, e) { if t.kind is .Punct && slice_text(create, t.from, t.to) == "(" { open = t.from; break } }
+    let at = open
+    for d in column_defs(create, e) {
+        for i in 0..base.cols.len() {
+            if base.cols[i].name != d.name || s.cols[i].gone { continue }
+            body.push(slice_text(create, at, d.from))
+            body.push(redefine(create, d, slice_text(create, d.from, d.name_to), base.cols[i], s.cols[i], e))
+            at = d.to
+        }
+    }
+    body.push(slice_text(create, at, create.len()))
+    let names = std.text.join([quote_ident(c.name, e) for c in info.columns if !is_filled_in(c)], ", ")
+    let out: Vec<str> = ["CREATE TABLE $temp $body", "INSERT INTO $temp ($names) SELECT $names FROM $table"]
+    if std.text.ascii_lower_str(create).contains("autoincrement") {
+        out.push("DELETE FROM sqlite_sequence WHERE name = ${quote_text("vein_new_${info.name}", e)}")
+        out.push("INSERT INTO sqlite_sequence (name, seq) SELECT ${quote_text("vein_new_${info.name}", e)}, seq FROM sqlite_sequence WHERE name = ${quote_text(info.name, e)}")
+    }
+    // With this on, renaming leaves views, triggers and references to the table alone.
+    out.push("PRAGMA legacy_alter_table = ON")
+    out.push("DROP TABLE $table")
+    out.push("ALTER TABLE $temp RENAME TO $table")
+    out.push("PRAGMA legacy_alter_table = OFF")
+    for i in 1..parts.len() { out.push(slice_text(info.ddl, parts[i].from, parts[i].to)) }
+    out
+}
+
+/// The statements that turn the table into `s`, in the order they have to run.
+pub fn shape_sql(info: TableInfo, s: Shape, engine: Engine) -> Vec<str> {
+    let base = shape_of(info, engine)
+    let t = table_ref(info.schema, info.name, engine)
+    let out: Vec<str> = []
+    let n = base.cols.len()
+    if engine is .Mysql {
+        // One statement, which MySQL applies as a whole or not at all.
+        let bits: Vec<str> = []
+        let defs = column_defs(info.ddl, engine)
+        for x in s.indexes { if x.was && x.gone { bits.push("DROP INDEX ${quote_ident(x.name, engine)}") } }
+        for i in 0..n { if s.cols[i].gone { bits.push("DROP COLUMN ${quote_ident(s.cols[i].was, engine)}") } }
+        for i in 0..n {
+            if s.cols[i].gone || s.cols[i] == base.cols[i] { continue }
+            for d in defs { if d.name == base.cols[i].name { bits.push("CHANGE COLUMN ${quote_ident(d.name, engine)} ${redefine(info.ddl, d, quote_ident(s.cols[i].name.trim(), engine), base.cols[i], s.cols[i], engine)}") } }
+        }
+        for i in n..s.cols.len() { bits.push("ADD COLUMN ${new_column(s.cols[i], engine)}") }
+        for x in s.indexes { if !x.was { bits.push("ADD ${if x.unique { "UNIQUE " } else { "" }}INDEX ${quote_ident(x.name.trim(), engine)} (${index_columns(x.columns, s, engine)})") } }
+        if bits.len() > 0 { out.push("ALTER TABLE $t\n  ${std.text.join(bits, ",\n  ")}") }
+        return out
+    }
+    if engine is .Sqlite {
+        let hard = false
+        for i in 0..n { let (a, b) = (base.cols[i].clone(), s.cols[i].clone()); if !b.gone && (a.ty != b.ty || a.nullable != b.nullable || a.default != b.default) { hard = true } }
+        if hard { out = rebuild(info, base, s) }
+    }
+    for x in s.indexes { if x.was && x.gone { out.push("DROP INDEX ${table_ref(info.schema, x.name, engine)}") } }
+    for i in 0..n { if s.cols[i].gone { out.push("ALTER TABLE $t DROP COLUMN ${quote_ident(s.cols[i].was, engine)}") } }
+    for i in 0..n {
+        let (a, b) = (base.cols[i].clone(), s.cols[i].clone())
+        if b.gone { continue }
+        let c = "ALTER TABLE $t ALTER COLUMN ${quote_ident(a.name, engine)}"
+        if engine is .Postgres {
+            let typed = a.ty != b.ty
+            // The old default may not fit the new type, so it steps aside.
+            if (typed && !a.default.is_empty()) || (a.default != b.default && b.default.trim().is_empty()) { out.push("$c DROP DEFAULT") }
+            if typed { out.push("$c TYPE ${b.ty.trim()} USING ${quote_ident(a.name, engine)}::${b.ty.trim()}") }
+            if (typed || a.default != b.default) && !b.default.trim().is_empty() { out.push("$c SET DEFAULT ${b.default.trim()}") }
+            if a.nullable != b.nullable { out.push("$c ${if b.nullable { "DROP" } else { "SET" }} NOT NULL") }
+        }
+        if a.name != b.name { out.push("ALTER TABLE $t RENAME COLUMN ${quote_ident(a.name, engine)} TO ${quote_ident(b.name.trim(), engine)}") }
+    }
+    for i in n..s.cols.len() { out.push("ALTER TABLE $t ADD COLUMN ${new_column(s.cols[i], engine)}") }
+    for x in s.indexes { if !x.was { out.push("CREATE ${if x.unique { "UNIQUE " } else { "" }}INDEX ${quote_ident(x.name.trim(), engine)} ON $t (${index_columns(x.columns, s, engine)})") } }
+    out
+}

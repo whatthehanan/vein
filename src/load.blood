@@ -258,3 +258,48 @@ pub fn import_apart(mut s: Session, p: Profile, password: str, j: Job, began: |C
     session_close(move own)
     r
 }
+
+// ---- changing a table
+
+/// Applies statements from `shape_sql`, all or none. Returns what went wrong, or "".
+pub fn reshape_run(mut s: Session, info: TableInfo, stmts: Vec<str>) -> str needs { DbSys } {
+    let bad = ""
+    if s.engine is .Mysql {
+        for sql in stmts { if bad.is_empty() { bad = quick(mut s, sql) } }
+        return bad
+    }
+    let lite = s.engine is .Sqlite
+    let keys = if lite { s.run("PRAGMA foreign_keys", 1).cell(0, 0) } else { "" }
+    let old = if lite { s.run("PRAGMA legacy_alter_table", 1).cell(0, 0) } else { "" }
+    // Dropping the old copy of a table would otherwise delete the rows that point to it.
+    if lite { let _ = quick(mut s, "PRAGMA foreign_keys = OFF") }
+    bad = quick(mut s, "BEGIN")
+    if bad.is_empty() {
+        let broken = if lite { s.run("SELECT count(*) FROM pragma_foreign_key_check", 1).cell(0, 0) } else { "" }
+        for sql in stmts { if bad.is_empty() { bad = quick(mut s, sql) } }
+        if bad.is_empty() && lite && s.run("SELECT count(*) FROM pragma_foreign_key_check", 1).cell(0, 0) != broken { bad = "Some rows would no longer match the rows they refer to." }
+        if bad.is_empty() { bad = quick(mut s, "COMMIT") }
+        if !bad.is_empty() { let _ = quick(mut s, "ROLLBACK") }
+    } else if lite && bad.contains("within a transaction") { bad = "A transaction is still open on this connection. Commit it or roll it back first." }
+    if lite {
+        let _ = quick(mut s, "PRAGMA foreign_keys = $keys")
+        let _ = quick(mut s, "PRAGMA legacy_alter_table = $old")
+    }
+    bad.replace("vein_new_${info.name}", info.name)
+}
+
+/// On a server this uses a connection of its own, because MySQL would commit whatever a query tab has
+/// open. It waits five seconds for others to let go of the table, and never blocks them for longer.
+pub fn reshape_apart(mut s: Session, p: Profile, password: str, info: TableInfo, stmts: Vec<str>, began: |CancelKey| -> ()) -> str needs { DbSys } {
+    if p.read_only { return "This connection is read-only." }
+    if p.engine is .Sqlite { return reshape_run(mut s, info, stmts) }
+    let own = session_open(p, password, false) catch { e => return e.message.clone() }
+    began(own.cancel_key())
+    let _ = quick(mut own, if p.engine is .Mysql { "SET SESSION lock_wait_timeout = 5, sql_mode = CONCAT(@@sql_mode, ',STRICT_ALL_TABLES')" } else { "SET lock_timeout = '5s'" })
+    let bad = try { use_schema(mut own, info.schema)?; "" } catch { e => e.message.clone() }
+    if bad.is_empty() { bad = reshape_run(mut own, info, stmts) }
+    session_close(move own)
+    let low = std.text.ascii_lower_str(bad)
+    if low.contains("lock wait timeout") || low.contains("lock timeout") { return "Someone else is using the table. It can also be a query tab here with an open transaction. Finish that with COMMIT or ROLLBACK, and try again." }
+    bad
+}

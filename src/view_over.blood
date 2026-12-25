@@ -12,7 +12,7 @@ pub fn overlays(s: State, w: f32, h: f32, p: Pal, mut v: ui.View<Msg>) {
             menu(s, m, w, h, p, mut v)
         }
         .Confirm(k) => {
-            sheet(mut v, 400.0, w, p) { mut v => confirm_card(k, p, mut v) }
+            sheet(mut v, if k.then is .Reshape { .. } { clamp(w - 120.0, 400.0, 680.0) } else { 400.0 }, w, p) { mut v => confirm_card(k, p, mut v) }
         }
         .SaveAs { name } => {
             sheet(mut v, 360.0, w, p) { mut v =>
@@ -34,6 +34,8 @@ pub fn overlays(s: State, w: f32, h: f32, p: Pal, mut v: ui.View<Msg>) {
                 sheet(mut v, wide, w, p) { mut v => value_card(s, cols, col, locked, wide, h, p, mut v) }
             }
         }
+        .Column { at } => sheet(mut v, 440.0, w, p) { mut v => column_card(s, at is .None, p, mut v) }
+        .Index => sheet(mut v, 440.0, w, p) { mut v => index_card(s, p, mut v) }
         .Import => import_sheet(s, w, h, p, mut v)
         .Shortcuts => keys_help(w, p, mut v)
     }
@@ -318,14 +320,58 @@ priv fn confirm_card(k: Confirm, p: Pal, mut v: ui.View<Msg>) {
             for i in 0..min_u64(stmts.len(), 5) { line(mut v, "${i}", preview(stmts[i]), 11.5, ui.FACE_MONO, p.text) }
         }
     }
+    if k.then is .Reshape { stmts, .. } {
+        let code = v.style(ui.Style { pad: ui.Insets.all(10.0), ..code_box(p) })
+        let ink_st = ink(mut v, 11.5, ui.FACE_MONO, p.text)
+        // Long lines wrap, so guess how many they take. A wrong guess only means scrolling.
+        let rows = 0u64
+        for q in stmts { for l in "$q;".split("\n") { rows += 1 + l.len() / 85 } }
+        v.scroll("code", ui.Box { h: .Fixed(clamp(rows.to_f32() * 17.0 + 24.0, 40.0, 260.0)), gap: 4.0, style: code }) { mut v =>
+            for i in 0..stmts.len() { v.row_ix(i, ui.Box {}) { mut v => v.text_box("t", "${stmts[i]};", .Fill, .Hug, ink_st) } }
+        }
+    }
     buttons(mut v) { mut v =>
         btn(mut v, "no", "Cancel", .Plain, p, .Dismiss)
-        btn(mut v, "yes", k.button, .Danger, p, .Yes)
+        btn(mut v, "yes", k.button, if k.button == "Change table" { .Primary } else { .Danger }, p, .Yes)
     }
 }
 
 priv fn palette_box(s: State, text: str, list: Vec<Entry>, pick: u64, from: u64, show: u64, wide: f32, card: ui.StyleId, p: Pal, mut v: ui.View<Msg>) {
     v.col("card", ui.Box { w: .Fixed(wide), style: card }) { mut v => palette_card(s, text, list, pick, from, show, p, mut v) }
+}
+
+priv fn draft_note(s: State, p: Pal, mut v: ui.View<Msg>) {
+    if s.draft_note.is_empty() { return }
+    let t = ink(mut v, 12.5, ui.FACE_REGULAR, p.red)
+    v.text_box("note", s.draft_note, .Fill, .Hug, t)
+}
+
+priv fn column_card(s: State, fresh: bool, p: Pal, mut v: ui.View<Msg>) {
+    let d = s.column
+    txt(mut v, "t", if fresh { "New column" } else { "Change ${d.was}" }, 15.0, ui.FACE_SEMIBOLD, p.text)
+    labeled(mut v, "name", "Name", p) { mut v => input(mut v, "in", "Name", d.name, "", false, p, |move x| .ColName(move x)) }
+    labeled(mut v, "type", "Type", p) { mut v => input(mut v, "in", "Type", d.ty, "", true, p, |move x| .ColType(move x)) }
+    labeled(mut v, "def", "Default", p) { mut v => input(mut v, "in", "Default", d.default, "None, or SQL such as 0 or 'new'", true, p, |move x| .ColDefault(move x)) }
+    labeled(mut v, "null", "", p) { mut v => check(mut v, "c", "Can be NULL", d.nullable, p, .ColNull) }
+    draft_note(s, p, mut v)
+    buttons(mut v) { mut v =>
+        btn(mut v, "no", "Cancel", .Plain, p, .Dismiss)
+        btn(mut v, "yes", if fresh { "Add" } else { "Done" }, .Primary, p, .ColDone)
+    }
+    v.key(.Enter, ui.Mods {}, .ColDone)
+}
+
+priv fn index_card(s: State, p: Pal, mut v: ui.View<Msg>) {
+    txt(mut v, "t", "New index", 15.0, ui.FACE_SEMIBOLD, p.text)
+    labeled(mut v, "name", "Name", p) { mut v => input(mut v, "in", "Name", s.index.name, "", false, p, |move x| .IdxName(move x)) }
+    labeled(mut v, "cols", "Columns", p) { mut v => input(mut v, "in", "Columns", s.index.columns, "One or more, separated by commas", true, p, |move x| .IdxCols(move x)) }
+    labeled(mut v, "uniq", "", p) { mut v => check(mut v, "c", "No two rows can have the same values", s.index.unique, p, .IdxUnique) }
+    draft_note(s, p, mut v)
+    buttons(mut v) { mut v =>
+        btn(mut v, "no", "Cancel", .Plain, p, .Dismiss)
+        btn(mut v, "yes", "Add", .Primary, p, .IdxDone)
+    }
+    v.key(.Enter, ui.Mods {}, .IdxDone)
 }
 
 /// How many rows of fields the form has.

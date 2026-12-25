@@ -43,6 +43,7 @@ Then press ⌘O to open a SQLite file, or ⌘N to connect to a server.
 - Page, sort and filter tables. Click with ⌘ on a foreign key to open the row it points at.
 - See a table's columns, indexes and `CREATE` statement.
 - Edits, new rows and deletions are staged and shown in color until you commit. They are applied in one transaction, so if one fails, none are kept.
+- Add, change, rename and drop columns, and add and drop indexes, in the Structure view. Changes are staged too, and Vein shows the SQL before it runs. If one statement fails, nothing is changed.
 - Right-click rows, columns, tabs and tables for what you can do with them.
 - Copy or export as CSV, JSON, SQL `INSERT` or Markdown.
 - Import CSV into a table, matching columns by name, or as a new table. If a row doesn't fit, Vein names its line and keeps none of them.
@@ -100,6 +101,7 @@ Before you do, know that the client can read **every** connection saved in Vein,
 - An SSH tunnel can't ask for a password or a passphrase. Use a key, and connect to the server once in Terminal first, so your Mac knows it.
 - IPv4 only.
 - Only tables with a primary key can be edited.
+- The Structure view doesn't change primary keys, foreign keys or checks, and doesn't make new tables. Write SQL for those.
 - A query shows its first 5,000 rows.
 - Files to import have to be UTF-8 text of at most 1 GB. Make a `mysqldump` of binary data with `--hex-blob`.
 - MySQL can't undo everything a dump does, so one that fails halfway leaves its first part behind. Vein says so before you run it.

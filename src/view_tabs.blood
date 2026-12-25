@@ -28,7 +28,18 @@ priv fn table_tab(s: State, c: u64, t: u64, w: f32, h: f32, p: Pal, mut v: ui.Vi
                 txt(mut v, "why", if s.conns[c].profile.read_only { "Read-only" } else if tab.object is .View { "View" } else { "No primary key" }, 12.0, ui.FACE_REGULAR, p.faint)
             }
             menu_btn(mut v, "export", "square.and.arrow.up", "Export", .Export, p)
-        } else { v.space() }
+        } else {
+            v.space()
+            if tab.shape is .Some(x) {
+                let n = x.changes(tab.info, engine)
+                if tab.running { txt(mut v, "n", "Changing…", 12.0, ui.FACE_MEDIUM, p.amber); btn_with(mut v, "stop", "stop.fill", "Stop", "⌘.", .Danger, p, .Stop) }
+                else {
+                    txt(mut v, "n", if n == 1 { "1 change" } else { "$n changes" }, 12.0, ui.FACE_MEDIUM, p.amber)
+                    btn(mut v, "discard", "Discard", .Quiet, p, .Discard)
+                    btn_with(mut v, "commit", "", "Commit…", "⌘S", .Primary, p, .Commit)
+                }
+            }
+        }
     }
     hline(mut v, "l1", p)
     match tab.pane {
@@ -45,7 +56,10 @@ priv fn table_tab(s: State, c: u64, t: u64, w: f32, h: f32, p: Pal, mut v: ui.Vi
                 } else { grid_view(s, c, t, w, left - used_h, p, mut v) }
             } else { waiting(mut v, left - used_h, s, tab, p) }
         }
-        .Structure => structure(tab, w, left, p, mut v)
+        .Structure => {
+            let used_h = if tab.error.is_empty() { 0.0f32 } else { error_bar(tab.error, p, mut v) }
+            structure(tab, engine, tab.fixed(s.conns[c].profile.read_only).is_empty(), left - used_h, p, mut v)
+        }
         .Ddl => {
             let body = v.style(ui.Style { clip_children: true })
             v.col("ddl", ui.Box { h: .Fixed(left), style: body }) { mut v =>
@@ -212,42 +226,65 @@ priv fn table_foot(s: State, tab: Tab, p: Pal, mut v: ui.View<Msg>) {
     }
 }
 
-priv fn structure(tab: Tab, w: f32, h: f32, p: Pal, mut v: ui.View<Msg>) {
-    let wide: [f32; 5] = [200.0, 170.0, 80.0, 170.0, 190.0]
-    v.scroll("structure", ui.Box { h: .Fixed(h), pad: ui.Insets { left: 16.0, top: 12.0, right: 16.0, bottom: 20.0 } }) { mut v =>
-        txt(mut v, "h1", "Columns", 13.0, ui.FACE_SEMIBOLD, p.text)
-        v.rect("s1", ui.Box { h: .Fixed(8.0) })
-        head_row(mut v, "ch", ["Name", "Type", "Nullable", "Default", "References"], wide, p)
-        for i in 0..tab.info.columns.len() {
-            let c = tab.info.columns[i]
-            v.row_at("c", i, ui.Box { h: .Fixed(28.0), align: .Center }) { mut v =>
-                v.row("n", ui.Box { w: .Fixed(wide[0]), align: .Center, gap: 5.0 }) { mut v =>
-                    if c.pk { sym(mut v, "k", "key.fill", 9.5, p.amber) } else { gap_w(mut v, 14.5) }
-                    line(mut v, "t", c.name, 12.5, ui.FACE_MEDIUM, p.text)
-                }
-                cell_text(mut v, "ty", std.text.ascii_lower_str(c.ty), wide[1], ui.FACE_MONO, p.func)
-                cell_text(mut v, "nu", if c.nullable { "yes" } else { "no" }, wide[2], ui.FACE_REGULAR, if c.nullable { p.dim } else { p.text })
-                cell_text(mut v, "de", if c.default is .Some(d) { d } else { c.extra }, wide[3], ui.FACE_MONO, p.dim)
-                if !c.fk_table.is_empty() { cell_text(mut v, "fk", "${c.fk_table}.${c.fk_column}", wide[4], ui.FACE_REGULAR, p.accent) }
-            }
+/// The color of a staged row: added, changed, going away, or as it was.
+priv fn staged(fresh: bool, changed: bool, gone: bool, p: Pal) -> Option<ui.Color> {
+    if gone { .Some(p.red.with_alpha(0.14)) } else if fresh { .Some(p.green.with_alpha(0.14)) } else if changed { .Some(p.amber.with_alpha(0.14)) } else { .None }
+}
+
+priv fn heading(mut v: ui.View<Msg>, key: str, title: str, add: str, open: bool, p: Pal, move msg: Msg) {
+    v.row(key, ui.Box { h: .Fixed(28.0), align: .Center, gap: 8.0 }) { mut v =>
+        txt(mut v, "t", title, 13.0, ui.FACE_SEMIBOLD, p.text)
+        if open { btn_with(mut v, "add", "plus", add, "", .Quiet, p, move msg) }
+    }
+}
+
+priv fn structure(tab: Tab, engine: Engine, open: bool, h: f32, p: Pal, mut v: ui.View<Msg>) {
+    let x = tab.draft_shape(engine)
+    let base = shape_of(tab.info, engine)
+    v.scroll("structure", ui.Box { h: .Fixed(h), pad: ui.Insets { left: 16.0, top: 8.0, right: 16.0, bottom: 20.0 } }) { mut v =>
+        heading(mut v, "h1", "Columns", "Column", open, p, .ColNew)
+        head_row(mut v, "ch", ["Name", "Type", "Nullable", "Default", "References"], COL_WIDE, p)
+        for i in 0..x.cols.len() {
+            let fresh = x.cols[i].was.is_empty()
+            let bg = staged(fresh, !fresh && x.cols[i] != base.cols[i], x.cols[i].gone, p)
+            let info = if fresh { ColumnInfo { name: "" } } else { tab.info.columns[i].clone() }
+            v.row_at("c", i, ui.Box { h: .Fixed(28.0), align: .Center, style: v.style(ui.Style { bg, radius: 4.0 }) }) { mut v => column_row(x.cols[i], info, i, open, p, mut v) }
             hline(mut v, "cl${i}", p)
         }
-        if tab.info.indexes.len() > 0 {
-            v.rect("s2", ui.Box { h: .Fixed(22.0) })
-            txt(mut v, "h2", "Indexes", 13.0, ui.FACE_SEMIBOLD, p.text)
-            v.rect("s3", ui.Box { h: .Fixed(8.0) })
-            head_row(mut v, "ih", ["Name", "Columns", "Unique"], [370.0, 250.0, 80.0, 0.0, 0.0], p)
-            for i in 0..tab.info.indexes.len() {
-                let x = tab.info.indexes[i]
-                v.row_at("i", i, ui.Box { h: .Fixed(28.0), align: .Center }) { mut v =>
-                    cell_text(mut v, "n", x.name, 370.0, ui.FACE_MEDIUM, p.text)
-                    cell_text(mut v, "c", x.columns, 250.0, ui.FACE_MONO, p.dim)
-                    cell_text(mut v, "u", if x.unique { "yes" } else { "no" }, 80.0, ui.FACE_REGULAR, p.dim)
+        if x.indexes.len() > 0 || open {
+            v.rect("s2", ui.Box { h: .Fixed(18.0) })
+            heading(mut v, "h2", "Indexes", "Index", open, p, .IdxNew)
+            if x.indexes.len() > 0 { head_row(mut v, "ih", ["Name", "Columns", "Unique"], [370.0, 250.0, 80.0, 0.0, 0.0], p) }
+            for i in 0..x.indexes.len() {
+                let d = x.indexes[i].clone()
+                v.row_at("i", i, ui.Box { h: .Fixed(28.0), align: .Center, style: v.style(ui.Style { bg: staged(!d.was, false, d.gone, p), radius: 4.0 }) }) { mut v =>
+                    cell_text(mut v, "n", d.name, 370.0, ui.FACE_MEDIUM, if d.gone { p.faint } else { p.text })
+                    cell_text(mut v, "c", d.columns, 250.0, ui.FACE_MONO, p.dim)
+                    cell_text(mut v, "u", if d.unique { "yes" } else { "no" }, 80.0, ui.FACE_REGULAR, p.dim)
+                    if open && !is_key_index(d.name, engine) { icon_btn(mut v, "x", if d.gone { "arrow.uturn.backward" } else { "trash" }, if d.gone { "Keep" } else { "Drop" }, false, true, p, .IdxDrop(i)) }
                 }
                 hline(mut v, "il${i}", p)
             }
         }
     }
+}
+
+const COL_WIDE: [f32; 5] = [200.0, 170.0, 80.0, 170.0, 190.0]
+
+priv fn column_row(d: ColDraft, info: ColumnInfo, i: u64, open: bool, p: Pal, mut v: ui.View<Msg>) {
+    let cells = v.style(ui.Style { radius: 4.0, hover_bg: if open && !d.gone { .Some(p.hover) } else { .None } })
+    v.row("cells", ui.Box { w: .Fixed(810.0), h: .Fixed(28.0), align: .Center, style: cells }) { mut v =>
+        if open && !d.gone { v.on_click(.ColEdit(i)) }
+        v.row("n", ui.Box { w: .Fixed(COL_WIDE[0]), align: .Center, gap: 5.0 }) { mut v =>
+            if info.pk { sym(mut v, "k", "key.fill", 9.5, p.amber) } else { gap_w(mut v, 14.5) }
+            line(mut v, "t", d.name, 12.5, ui.FACE_MEDIUM, if d.gone { p.faint } else { p.text })
+        }
+        cell_text(mut v, "ty", std.text.ascii_lower_str(d.ty), COL_WIDE[1], ui.FACE_MONO, p.func)
+        cell_text(mut v, "nu", if d.nullable { "yes" } else { "no" }, COL_WIDE[2], ui.FACE_REGULAR, if d.nullable { p.dim } else { p.text })
+        cell_text(mut v, "de", if !d.default.is_empty() { d.default.clone() } else { info.extra.clone() }, COL_WIDE[3], ui.FACE_MONO, p.dim)
+        if !info.fk_table.is_empty() { cell_text(mut v, "fk", "${info.fk_table}.${info.fk_column}", COL_WIDE[4], ui.FACE_REGULAR, p.accent) }
+    }
+    if open { icon_btn(mut v, "x", if d.gone { "arrow.uturn.backward" } else { "trash" }, if d.gone { "Keep" } else { "Drop" }, false, true, p, .ColDrop(i)) }
 }
 
 priv fn head_row(mut v: ui.View<Msg>, key: str, names: Vec<str>, wide: [f32; 5], p: Pal) {

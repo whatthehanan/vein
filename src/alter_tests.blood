@@ -1,0 +1,137 @@
+/// Changing a table's structure. SQLite always runs, the servers as in live_tests.blood.
+namespace vein
+
+test "definitions are found and changed without touching the rest" {
+    let ddl = "CREATE TABLE \"a(b\" (\n  id INTEGER PRIMARY KEY, -- the key, of course\n  \"na me\" varchar(20) COLLATE nocase NOT NULL DEFAULT 'x, (y' CHECK (length(\"na me\") > 1),\n  key text,\n  bare,\n  CONSTRAINT u UNIQUE (key, bare),\n  CHECK (key <> 'not null')\n)"
+    let d = column_defs(ddl, .Sqlite)
+    assert [x.name.clone() for x in d] == ["id", "na me", "key", "bare"]
+    assert d[1].value == "'x, (y'"
+    let was = ColDraft { name: "na me", ty: "varchar(20)", nullable: false, default: "'x, (y'" }
+    let now = ColDraft { name: "na me", ty: "text", nullable: true, default: "" }
+    assert redefine(ddl, d[1], "\"na me\"", was, now, .Sqlite) == "\"na me\" text COLLATE nocase   CHECK (length(\"na me\") > 1)"
+    let b = ColDraft { name: "bare" }
+    assert redefine(ddl, d[3], "bare", b, ColDraft { ty: "int", nullable: false, default: "0", ..b.clone() }, .Sqlite) == "bare int NOT NULL DEFAULT 0"
+}
+
+test "mysql columns keep what the change isn't about" {
+    let ddl = "CREATE TABLE `t` (\n  `id` int unsigned NOT NULL AUTO_INCREMENT,\n  `n` varchar(9) CHARACTER SET latin1 COLLATE latin1_bin DEFAULT NULL COMMENT 'not null, default 1',\n  `d` datetime(3) DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3) /*!80023 INVISIBLE */,\n  `f` bit(1) DEFAULT b'0',\n  PRIMARY KEY (`id`),\n  KEY `k` (`n`)\n) ENGINE=InnoDB"
+    let info = TableInfo { name: "t", ddl, columns: [ColumnInfo { name: "id", ty: "int unsigned", nullable: false, extra: "auto_increment" }, ColumnInfo { name: "n", ty: "varchar(9)" }, ColumnInfo { name: "d", ty: "datetime(3)", default: .Some("CURRENT_TIMESTAMP(3)"), extra: "default_generated on update current_timestamp(3)" }, ColumnInfo { name: "f", ty: "bit(1)", default: .Some("b'0'") }] }
+    let s = shape_of(info, .Mysql)
+    assert s.cols[2].default == "CURRENT_TIMESTAMP(3)" && s.cols[3].default == "b'0'" && s.cols[1].default == ""
+    assert s.changes(info, .Mysql) == 0 && shape_sql(info, s, .Mysql).len() == 0
+    s.cols[0].ty = "bigint unsigned"
+    s.cols[1].nullable = false
+    s.cols[2].name = "at"
+    assert s.changes(info, .Mysql) == 3
+    let q = shape_sql(info, s, .Mysql)
+    assert q.len() == 1
+    assert q[0].contains("CHANGE COLUMN `id` `id` bigint unsigned NOT NULL AUTO_INCREMENT")
+    assert q[0].contains("CHANGE COLUMN `n` `n` varchar(9) CHARACTER SET latin1 COLLATE latin1_bin  COMMENT 'not null, default 1' NOT NULL")
+    assert q[0].contains("CHANGE COLUMN `d` `at` datetime(3) DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3) /*!80023 INVISIBLE */")
+}
+
+test "changes that make no sense are named" {
+    let info = TableInfo { name: "t", columns: [ColumnInfo { name: "a", ty: "int" }, ColumnInfo { name: "g", ty: "int", extra: "generated" }] }
+    let s = shape_of(info, .Postgres)
+    assert shape_problem(s, info, .Postgres) == ""
+    s.cols[1].ty = "text"
+    assert shape_problem(s, info, .Postgres).contains("computed")
+    s.cols[1].gone = true
+    s.cols.push(ColDraft { name: "A", ty: "int" })
+    assert shape_problem(s, info, .Postgres).contains("Two columns")
+    s.cols[0].gone = true
+    s.cols[2].gone = true
+    assert shape_problem(s, info, .Postgres).contains("at least one")
+}
+
+/// Reads the table, lets `change` edit it, and applies that.
+priv fn reshaped(mut s: Session, schema: str, change: |mut Shape| -> ()) -> str needs { DbSys } fails { DbError } {
+    let info = describe(mut s, schema, "vein_alt")?
+    let x = shape_of(info, s.engine)
+    change(mut x)
+    let bad = shape_problem(x, info, s.engine)
+    if !bad.is_empty() { return bad }
+    let e = s.engine
+    reshape_run(mut s, info, shape_sql(info, x, e))
+}
+
+priv fn check_alter(p: Profile, pw: str, schema: str) needs { DbSys } fails { DbError } {
+    let s = session_open(p, pw, true)?
+    let bad = try { check_alter_in(mut s, schema)?; "" } catch { e => e.message.clone() }
+    for q in ["DROP VIEW IF EXISTS vein_alt_v", "DROP TABLE IF EXISTS vein_kid", "DROP TABLE IF EXISTS vein_alt"] { let _ = s.run(q, 1) }
+    session_close(move s)
+    if !bad.is_empty() { fail DbError { message: bad } }
+}
+
+priv fn check_alter_in(mut s: Session, schema: str) needs { DbSys } fails { DbError } {
+    let e = s.engine
+    for q in ["DROP VIEW IF EXISTS vein_alt_v", "DROP TABLE IF EXISTS vein_kid", "DROP TABLE IF EXISTS vein_alt"] { let _ = s.run(q, 1) }
+    let id = match e { .Sqlite => "integer PRIMARY KEY AUTOINCREMENT", .Mysql => "bigint AUTO_INCREMENT PRIMARY KEY", .Postgres => "bigserial PRIMARY KEY" }
+    must(mut s, "CREATE TABLE vein_alt (id $id, name varchar(20) DEFAULT 'it''s' CHECK (length(name) > 1), n varchar(9), old int)")?
+    must(mut s, "CREATE INDEX vein_alt_n ON vein_alt (n)")?
+    must(mut s, "CREATE TABLE vein_kid (a bigint, FOREIGN KEY (a) REFERENCES vein_alt (id) ON DELETE CASCADE)")?
+    must(mut s, "CREATE VIEW vein_alt_v AS SELECT id, name FROM vein_alt")?
+    must(mut s, "INSERT INTO vein_alt (id, name, n, old) VALUES (5, 'five', '5', 1), (90, 'gone', '6', 1)")?
+    must(mut s, "DELETE FROM vein_alt WHERE id = 90")?
+    if e is .Postgres { must(mut s, "SELECT setval('vein_alt_id_seq', 90)")? }
+    must(mut s, "INSERT INTO vein_kid VALUES (5)")?
+    if e is .Sqlite {
+        must(mut s, "PRAGMA foreign_keys = ON")?
+        must(mut s, "CREATE TRIGGER vein_alt_t AFTER INSERT ON vein_alt BEGIN UPDATE vein_alt SET old = 77 WHERE id = new.id; END")?
+    }
+    let big = if e is .Sqlite { "integer" } else { "bigint" }
+    // Everything at once.
+    let a = reshaped(mut s, schema, |mut x| {
+        x.cols[2].ty = big.clone(); x.cols[2].nullable = false; x.cols[2].default = "3"; x.cols[2].name = "num ber"
+        x.cols.push(ColDraft { name: "extra", ty: "varchar(5)", nullable: false, default: "'e'" })
+        x.indexes.push(IndexDraft { name: "vein_alt_x", columns: "extra, num ber", unique: true })
+    })?
+    want(a == "", "change: $a")?
+    let i = describe(mut s, schema, "vein_alt")?
+    let c = i.columns[2].clone()
+    want(c.name == "num ber" && std.text.ascii_lower_str(c.ty).starts_with(big) && !c.nullable && (c.default ?? "") == "3", "column: ${c.name} ${c.ty} ${c.default ?? "-"}")?
+    let names = [x.name.clone() for x in i.indexes]
+    want(names.contains("vein_alt_x") && names.contains("vein_alt_n"), "indexes")?
+    want(i.columns.len() == 5 && i.columns[4].name == "extra", "added")?
+    let q = quote_ident("num ber", e)
+    want(s.run("SELECT $q FROM vein_alt WHERE id = 5", 1).cell(0, 0) == "5", "the rows changed")?
+    want(s.run("SELECT count(*) FROM vein_kid", 1).cell(0, 0) == "1", "rows that point here were deleted")?
+    want(s.run("SELECT name FROM vein_alt_v", 1).cell(0, 0) == "five", "the view broke")?
+    let r = s.run("INSERT INTO vein_alt (n2) VALUES (1)", 1)
+    want(r.is_err(), "nonsense worked")?
+    must(mut s, "INSERT INTO vein_alt (name) VALUES ('next')")?
+    want(s.run("SELECT max(id) FROM vein_alt", 1).cell(0, 0) == "91", "the id counter went back to ${s.run("SELECT max(id) FROM vein_alt", 1).cell(0, 0)}")?
+    want(s.run("SELECT name FROM vein_alt WHERE id = 91", 1).cell(0, 0) == "next", "insert")?
+    if e is .Sqlite {
+        want(s.run("SELECT old FROM vein_alt WHERE id = 91", 1).cell(0, 0) == "77", "the trigger is gone")?
+        want(s.run("PRAGMA foreign_keys", 1).cell(0, 0) == "1", "foreign keys stayed off")?
+        want(s.run("INSERT INTO vein_kid VALUES (12345)", 1).is_err(), "the reference is gone")?
+    }
+    // A change the rows don't allow leaves everything as it was, also the part that would have worked.
+    let b = reshaped(mut s, schema, |mut x| { x.cols[3].gone = true; x.cols[1].name = "title"; x.cols[1].ty = big.clone(); x.cols.push(ColDraft { name: "more", ty: "int", default: "nonsense(" }) })?
+    want(b != "" && !b.contains("vein_new_"), "a bad change worked: $b")?
+    let k = describe(mut s, schema, "vein_alt")?
+    want(k.columns.len() == 5 && k.columns[1].name == "name" && k.columns[3].name == "old", "a failed change left something")?
+    // Dropping.
+    let d = reshaped(mut s, schema, |mut x| { x.cols[2].nullable = true; x.cols[2].default = ""; for i in 0..x.indexes.len() { if x.indexes[i].name == "vein_alt_x" { x.indexes[i].gone = true } }; x.cols[4].gone = true })?
+    want(d == "", "drop: $d")?
+    let l = describe(mut s, schema, "vein_alt")?
+    want(l.columns.len() == 4 && l.columns[2].nullable && (l.columns[2].default ?? "NULL") == "NULL", "after dropping: ${l.columns.len()} ${l.columns[2].default ?? "-"}")?
+}
+
+test "change a sqlite table" {
+    provide { LiveSys } {
+        assert (try { check_alter(Profile { path: ":memory:" }, "", "main")?; "" } catch { e => e.message.clone() }) == ""
+    }
+}
+
+test "live: change mysql and postgres tables" {
+    provide { LiveSys } {
+        for (name, engine) in [("VEIN_TEST_MYSQL", Engine.Mysql), ("VEIN_TEST_PG", Engine.Postgres)] {
+            if live_profile(name, engine) is .Some((p, pw)) {
+                let schema = if engine is .Postgres { "public" } else { p.database.clone() }
+                assert (try { check_alter(p, pw, schema)?; "" } catch { e => e.message.clone() }) == ""
+            }
+        }
+    }
+}

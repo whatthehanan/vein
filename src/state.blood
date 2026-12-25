@@ -26,6 +26,8 @@ pub struct Tab {
     pub filters: Vec<Filter> = []
     pub show_filters: bool = false
     pub sort: Sort = Sort {}
+    /// Staged changes to the columns and indexes.
+    pub shape: Option<Shape> = .None
     pub page: u64 = 0
     pub total: Option<u64> = .None
     // A query tab.
@@ -52,6 +54,8 @@ pub struct Conn {
     pub phase: Phase = .Connecting
     pub error: str = ""
     pub key: CancelKey = CancelKey { engine: .Sqlite, id: 0 }
+    /// A second connection that is busy changing a table, for stopping it.
+    pub side_job: Option<CancelKey> = .None
     pub catalog: Catalog = Catalog {}
     pub tabs: Vec<Tab> = []
     pub active: u64 = 0
@@ -103,6 +107,7 @@ pub struct Importer {
 /// Something waiting for a yes.
 pub enum Pending {
     Run { stmts: Vec<str> }
+    Reshape { tab: u64, stmts: Vec<str> }
     Remove { id: str }
     CloseTab { at: u64 }
     CloseConn
@@ -124,6 +129,9 @@ pub enum Overlay {
     Value { row: u64, col: u64 }
     SaveAs { name: str }
     Import
+    /// A column or an index, new or at this place in the staged shape.
+    Column { at: Option<u64> }
+    Index
     Shortcuts
 }
 
@@ -131,7 +139,7 @@ pub enum Overlay {
 pub struct Toast { pub id: u64, pub text: str, pub tone: Tone, pub until: u64 }
 
 /// Where keyboard focus should go after the next draw.
-@derive(Copy, Eq) pub enum Focus { Editor, Grid, Cell, Palette, FormFirst, Value, SaveAs, Search, Filter(u64) }
+@derive(Copy, Eq) pub enum Focus { Column, Editor, Grid, Cell, Palette, FormFirst, Value, SaveAs, Search, Filter(u64) }
 
 pub struct State {
     pub saved: Saved = Saved {}
@@ -149,6 +157,10 @@ pub struct State {
     pub form: Form = Form {}
     pub value: Editor = Editor {}
     pub importer: Importer = Importer {}
+    /// What the column and index dialogs hold while they are open.
+    pub column: ColDraft = ColDraft {}
+    pub index: IndexDraft = IndexDraft {}
+    pub draft_note: str = ""
     pub side: Side = .Tables
     pub inspector: bool = false
     pub sidebar_w: f32 = 232.0
@@ -203,6 +215,8 @@ pub enum Msg {
     Export(Format), CopyAs(Format), CopyCell, CopyValues, CopyRows, CopyColumn(u64), CopyText(str), PasteCell(str)
     /// Chooses a file: CSV or a script, and for CSV the table it goes into, or "" for a new one.
     Import(bool, str), ImportFile { path: str, csv: bool, table: str }
+    ColEdit(u64), ColNew, ColDrop(u64), ColName(str), ColType(str), ColDefault(str), ColNull, ColDone
+    IdxNew, IdxDrop(u64), IdxName(str), IdxCols(str), IdxUnique, IdxDone
     ImportName(str), ImportHeader, ImportNulls, ImportInto(u64, Option<u64>), ImportGo, ImportStop
 }
 
@@ -282,6 +296,7 @@ pub fn Conn.schema(c: Conn) -> str { c.catalog.schema.clone() }
 pub fn Tab.locked(t: Tab, read_only: bool) -> str {
     if t.kind is .Query { return "Query results are read-only. Open the table to edit its rows." }
     if !t.described { return "Still loading." }
+    if t.shape is .Some(_) { return "Commit or discard your changes to the structure first." }
     edit_block(t.info, t.grids[0], read_only, t.object)
 }
 
@@ -290,7 +305,18 @@ pub fn Tab.pages(t: Tab) -> Option<u64> {
 }
 
 /// The tab holds something that closing would lose.
-pub fn Tab.dirty(t: Tab) -> bool { t.kind is .Table && t.grids[0].pending() > 0 }
+pub fn Tab.dirty(t: Tab) -> bool { t.kind is .Table && (t.grids[0].pending() > 0 || t.shape is .Some(_)) }
+
+/// Why the structure of this tab can't be changed, or "".
+pub fn Tab.fixed(t: Tab, read_only: bool) -> str {
+    if read_only { return "This connection is read-only." }
+    if !(t.object is .Table) { return "Only tables can be changed here." }
+    if !t.described { return "Still loading." }
+    if t.running && t.shape is .Some(_) { return "Still working." }
+    if std.text.ascii_lower_str(slice_text(t.info.ddl, 0, 20)) == "create virtual table" || t.info.ddl.starts_with("CREATE FOREIGN") { return "This kind of table can't be changed here." }
+    if t.grids[0].pending() > 0 { return "Commit or discard your changed rows first." }
+    ""
+}
 
 /// The objects the sidebar lists, as indexes into the catalog: tables and then views, or the best
 /// match first while searching.
