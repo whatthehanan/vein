@@ -1,0 +1,118 @@
+/// The dialog for importing CSV files and running SQL files.
+namespace vein
+
+pub fn import_sheet(s: State, w: f32, h: f32, p: Pal, mut v: ui.View<Msg>) {
+    let m = s.importer
+    let on = match s.importing() { .Some(c) => s.conns[c].profile.name.clone(), .None => "" }
+    let room = clamp(h - 420.0, 90.0, 300.0)
+    sheet(mut v, 540.0, w, p) { mut v => import_card(m, on, room, p, mut v) }
+}
+
+priv fn file_name(path: str) -> str {
+    let from = 0u64
+    for i in 0..path.len() { if path.byte(i) == '/' { from = i + 1 } }
+    slice_text(path, from, path.len())
+}
+
+priv fn import_card(m: Importer, on: str, room: f32, p: Pal, mut v: ui.View<Msg>) {
+    let file = file_name(m.found.path)
+    txt(mut v, "t", if m.found.csv { "Import $file" } else { "Run $file" }, 15.0, ui.FACE_SEMIBOLD, p.text)
+    if m.reading { txt(mut v, "wait", "Reading the file…", 13.0, ui.FACE_REGULAR, p.dim) }
+    else if !m.found.error.is_empty() { import_note(m.found.error, p.red, p, mut v) }
+    else {
+        if m.found.csv { import_csv_part(m, room, p, mut v) } else { import_sql_part(m, on, p, mut v) }
+        if !m.error.is_empty() { import_note(m.error, p.red, p, mut v) }
+    }
+    if m.running { import_progress(m, p, mut v) }
+    let ok = !m.reading && m.found.error.is_empty()
+    buttons(mut v) { mut v =>
+        if m.running { btn(mut v, "stop", if m.stopping { "Stopping…" } else { "Stop" }, .Plain, p, .ImportStop) }
+        else {
+            btn(mut v, "no", if ok { "Cancel" } else { "Close" }, .Plain, p, .Dismiss)
+            if ok { btn(mut v, "go", import_verb(m), if !m.found.csv && m.found.plan.drops > 0 { .Danger } else { .Primary }, p, .ImportGo) }
+        }
+    }
+    if ok && !m.running { v.key(.Enter, ui.Mods {}, .ImportGo) }
+}
+
+priv fn import_verb(m: Importer) -> str {
+    if !m.found.csv { return "Run" }
+    if m.rows() == 1 { "Import 1 row" } else { "Import ${grouped(m.rows())} rows" }
+}
+
+priv fn import_note(text: str, c: ui.Color, p: Pal, mut v: ui.View<Msg>) {
+    let _ = p
+    let st = v.style(ui.Style { bg: .Some(c.with_alpha(0.12)), radius: 6.0, pad: ui.Insets.xy(10.0, 8.0) })
+    v.row("note", ui.Box { gap: 8.0, style: st }) { mut v =>
+        sym(mut v, "i", "exclamationmark.triangle.fill", 12.0, c)
+        let t = ink(mut v, 12.5, ui.FACE_REGULAR, c)
+        v.text_box("t", text, .Fill, .Hug, t)
+    }
+}
+
+priv fn import_progress(m: Importer, p: Pal, mut v: ui.View<Msg>) {
+    let part = if m.found.size == 0 { 0.0f32 } else { clamp(m.at.to_f32() / m.found.size.to_f32(), 0.0, 1.0) }
+    let tray = v.style(ui.Style { bg: .Some(p.press), radius: 3.0 })
+    let bar = v.style(ui.Style { bg: .Some(solid_accent(p)), radius: 3.0 })
+    v.row("bar", ui.Box { h: .Fixed(6.0), style: tray }) { mut v => v.rect("on", ui.Box { w: .Fixed(500.0 * part), h: .Fixed(6.0), style: bar }) }
+}
+
+priv fn import_csv_part(m: Importer, room: f32, p: Pal, mut v: ui.View<Msg>) {
+    if m.table.is_empty() { labeled(mut v, "name", "New table", p) { mut v => input(mut v, "in", "New table", m.name, "Name", false, p, |move x| .ImportName(move x)) } }
+    else { labeled(mut v, "into", "Into", p) { mut v => txt(mut v, "t", m.table, 13.0, ui.FACE_MEDIUM, p.text) } }
+    labeled(mut v, "opts", "", p) { mut v =>
+        check(mut v, "head", "First row has the column names", m.header, p, .ImportHeader)
+        check(mut v, "nulls", "Empty values are NULL", m.nulls, p, .ImportNulls)
+    }
+    let box = v.style(ui.Style { clip_children: true, ..code_box(p) })
+    let n = m.found.guesses.len()
+    v.col("cols", ui.Box { style: box }) { mut v =>
+        let tall = n.to_f32() * 30.0
+        if tall > room { v.scroll("s", ui.Box { h: .Fixed(room) }) { mut v => import_cols(m, p, mut v) } } else { v.col("s", ui.Box {}) { mut v => import_cols(m, p, mut v) } }
+    }
+}
+
+priv fn import_cols(m: Importer, p: Pal, mut v: ui.View<Msg>) {
+    for i in 0..m.found.guesses.len() {
+        v.row_ix(i, ui.Box { h: .Fixed(30.0), align: .Center, gap: 10.0, pad: ui.Insets.xy(10.0, 0.0) }) { mut v => import_col(m, i, p, mut v) }
+    }
+}
+
+/// One column of the file: its name, a value from it, and where it goes.
+priv fn import_col(m: Importer, i: u64, p: Pal, mut v: ui.View<Msg>) {
+    let row = if m.header { 1u64 } else { 0 }
+    let left = ink(mut v, 12.5, ui.FACE_MEDIUM, p.text)
+    v.text_box("n", preview(m.column(i)), .Fixed(130.0), .Fixed(18.0), left)
+    let eg = if row < m.found.sample.len() { m.found.sample[row][i].clone() ?? "" } else { "" }
+    let dim = ink(mut v, 12.0, ui.FACE_MONO, p.faint)
+    v.text_box("v", clip(preview(eg), 22), .Fill, .Fixed(18.0), dim)
+    sym(mut v, "a", "arrow.right", 10.0, p.faint)
+    if m.table.is_empty() {
+        let t = ink(mut v, 12.0, ui.FACE_MONO, p.dim)
+        v.text_box("k", match m.kind(i) { .Int => "whole number", .Real => "number", _ => "text" }, .Fixed(150.0), .Fixed(18.0), t)
+        return
+    }
+    let name = if m.into[i] is .Some(k) { m.info.columns[k].name.clone() } else { "Leave out" }
+    let st = v.style(picker_style(p))
+    v.row("to", ui.Box { w: .Fixed(150.0), h: .Fixed(24.0), align: .Center, gap: 6.0, style: st }) { mut v =>
+        line(mut v, "t", name, 12.5, ui.FACE_REGULAR, if m.into[i] is .Some(_) { p.text } else { p.faint })
+        sym(mut v, "c", "chevron.down", 9.0, p.dim)
+    }
+    v.on_input { move e => if e.kind is .Down { .. } { .Send(.OpenMenu(Menu { what: .Into(i), x: e.rect.x, y: e.rect.y + e.rect.h + 4.0 })) } else { .Pass } }
+}
+
+/// At most `n` characters, so a long value can't push into the next column.
+priv fn clip(s: str, n: u64) -> str {
+    let i = 0u64
+    let k = 0u64
+    while i < s.len() && k < n { i += 1; while i < s.len() && s.byte(i) & 0xC0 == 0x80 { i += 1 }; k += 1 }
+    if i < s.len() { "${slice_text(s, 0, i)}…" } else { s.clone() }
+}
+
+priv fn import_sql_part(m: Importer, on: str, p: Pal, mut v: ui.View<Msg>) {
+    let q = m.found.plan
+    let st = ink(mut v, 13.0, ui.FACE_REGULAR, p.dim)
+    let many = if q.statements == 1 { "1 statement" } else { "${grouped(q.statements)} statements" }
+    v.text_box("b", "$many will run on $on. ${if q.whole { "If one fails, nothing is changed." } else { "If one fails, the ones before it stay, because this file can't run as a single transaction." }}", .Fill, .Hug, st)
+    if q.drops > 0 { import_note(if q.drops == 1 { "1 of them drops or empties something." } else { "${grouped(q.drops)} of them drop or empty something." }, p.amber, p, mut v) }
+}

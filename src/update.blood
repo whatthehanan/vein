@@ -104,6 +104,57 @@ pub fn update(mut s: State, move m: Msg, mut fx: Vec<Fx>) {
             }
         }
         .FormSave(go) => save_form(mut s, go, mut fx)
+        .Import(csv, table) => {
+            s.overlay = .None
+            if s.importer.running { s.overlay = .Import; return }
+            let .Some(c) = s.cur else { return }
+            if !(s.conns[c].phase is .Ready) { s.toast("Not connected. Press ⌘R to reconnect.", .Bad); return }
+            if s.conns[c].profile.read_only { s.toast("This connection is read-only.", .Info); return }
+            fx.push(.ChooseImport { csv, table: table.clone() })
+        }
+        .ImportFile { path, csv, table } => {
+            let .Some(c) = s.cur else { return }
+            if s.importer.running || s.conns[c].profile.read_only { return }
+            let schema = s.conns[c].schema()
+            s.importer = Importer { gen: s.conns[c].gen, schema: schema.clone(), table: table.clone(), name: stem(path), found: Found { path: path.clone(), csv }, reading: true }
+            s.overlay = .Import
+            ask(mut s, c, .Look { path: path.clone(), csv, schema: move schema, table: table.clone() }, mut fx)
+        }
+        .ImportName(v) => s.importer.name = v.clone()
+        .ImportHeader => { s.importer.header = !s.importer.header; s.importer.into = match_columns(s.importer) }
+        .ImportNulls => s.importer.nulls = !s.importer.nulls
+        .ImportInto(i, k) => {
+            s.overlay = .Import
+            if i >= s.importer.into.len() { return }
+            // Each column of the table is filled once.
+            for j in 0..s.importer.into.len() { if k is .Some(_) && s.importer.into[j] == k { s.importer.into[j] = .None } }
+            s.importer.into[i] = k
+        }
+        .ImportGo => {
+            let .Some(c) = s.importing() else { return }
+            if s.importer.running || s.importer.reading || s.conns[c].profile.read_only { return }
+            s.importer.error = import_problem(s.importer)
+            if !s.importer.error.is_empty() { return }
+            s.importer.running = true
+            s.importer.stopping = false
+            s.importer.at = 0
+            s.importer.key = if s.conns[c].profile.engine is .Sqlite { .Some(s.conns[c].key) } else { .None }
+            let job = import_job(s.importer, s.conns[c].profile.engine)
+            ask(mut s, c, .Import(move job), mut fx)
+        }
+        .ImportStop => if s.importing() is .Some(c) {
+            if !s.importer.running { return }
+            s.importer.stopping = true
+            // First the word to stop, so that the statement cut short next isn't taken for an error.
+            fx.push(.Send { slot: s.conns[c].slot, req: .StopImport })
+            if s.importer.key is .Some(key) {
+                if key.engine is .Sqlite { fx.push(.Interrupt { db: key.id }) }
+                else { fx.push(.Send { slot: SLOTS, req: .Cancel { profile: s.conns[c].profile.clone(), password: s.conns[c].password.clone(), key } }) }
+            }
+        }
+        .Dismiss if s.overlay is .Menu(m) && m.what is .Into(_) => s.overlay = .Import
+        // A running import can only be stopped, not hidden.
+        .Dismiss if s.importer.running => s.overlay = .Import
         .Dismiss => { s.overlay = .None; s.hints = []; if s.here() is .Some((c, t)) { s.focus = .Some(if s.conns[c].tabs[t].kind is .Query { .Editor } else { .Grid }) } }
         .Yes => {
             let was = std.mem.replace(mut s.overlay, .None)
@@ -1019,6 +1070,104 @@ priv fn on_editor(mut s: State, c: u64, t: u64, move ev: Ed, w: f32, h: f32, mut
     s.hints = if typed { suggest(s.conns[c].tabs[t].editor, s.conns[c].catalog, s.conns[c].profile.engine, 8) } else { [] }
 }
 
+// ---- importing
+
+/// The connection the import dialog is for.
+pub fn State.importing(s: State) -> Option<u64> {
+    for i in 0..s.conns.len() { if s.conns[i].gen == s.importer.gen { return .Some(i) } }
+    .None
+}
+
+/// The name of a column of the file.
+pub fn Importer.column(m: Importer, i: u64) -> str {
+    if m.header && m.found.sample.len() > 0 && i < m.found.sample[0].len() { return (m.found.sample[0][i].clone() ?? "").trim().clone() }
+    "column_${i + 1}"
+}
+
+/// Rows the import will add.
+pub fn Importer.rows(m: Importer) -> u64 { if m.header && m.found.records > 0 { m.found.records - 1 } else { m.found.records } }
+
+priv fn is_filled_in(c: ColumnInfo) -> bool { c.extra.contains("generated") && !c.extra.contains("default_generated") }
+
+/// Pairs the file's columns with the table's: by name under a header, and by position otherwise.
+pub fn match_columns(m: Importer) -> Vec<Option<u64>> {
+    let open = [k for k in 0..m.info.columns.len() if !is_filled_in(m.info.columns[k])]
+    let out: Vec<Option<u64>> = []
+    for i in 0..m.found.guesses.len() {
+        let hit: Option<u64> = .None
+        if !m.header { if i < open.len() { hit = .Some(open[i]) } }
+        else {
+            let name = std.text.ascii_lower_str(m.column(i))
+            for k in open { if hit is .None && std.text.ascii_lower_str(m.info.columns[k].name) == name { hit = .Some(k) } }
+            for o in out { if o == hit { hit = .None } }
+        }
+        out.push(hit)
+    }
+    out
+}
+
+/// The type a column of a new table gets.
+pub fn Importer.kind(m: Importer, i: u64) -> Guess {
+    let g = m.found.guesses[i]
+    if m.header || m.found.sample.len() == 0 { g } else { g.wider(guess(m.found.sample[0][i])) }
+}
+
+/// What keeps the import from starting, or "".
+pub fn import_problem(m: Importer) -> str {
+    if !m.found.error.is_empty() { return m.found.error.clone() }
+    if !m.found.csv { return "" }
+    if m.rows() == 0 { return "There are no rows below the header." }
+    if !m.table.is_empty() {
+        for o in m.into { if o is .Some(_) { return "" } }
+        return "Choose a column of ${m.table} for at least one column of the file."
+    }
+    if m.name.trim().is_empty() { return "Enter a name for the new table." }
+    for i in 0..m.found.guesses.len() {
+        let a = std.text.ascii_lower_str(m.column(i))
+        if a.is_empty() { return "Column ${i + 1} has no name. Turn off the header row, or name it in the file." }
+        for j in 0..i { if std.text.ascii_lower_str(m.column(j)) == a { return "Two columns are named ${m.column(i)}." } }
+    }
+    ""
+}
+
+pub fn import_job(m: Importer, engine: Engine) -> Job {
+    let j = Job { path: m.found.path.clone(), csv: m.found.csv, size: m.found.size, schema: m.schema.clone(), table: m.table.clone(), sep: m.found.sep, header: m.header, nulls: m.nulls, whole: m.found.plan.whole }
+    if !m.found.csv { return j }
+    if m.table.is_empty() {
+        j.create = true
+        j.table = m.name.trim().clone()
+        for i in 0..m.found.guesses.len() { j.cols.push(ColumnInfo { name: m.column(i), ty: m.kind(i).sql(engine) }); j.from.push(i) }
+        return j
+    }
+    for i in 0..m.into.len() { if m.into[i] is .Some(k) { j.cols.push(m.info.columns[k].clone()); j.from.push(i) } }
+    j
+}
+
+priv fn on_imported(mut s: State, c: u64, r: Loaded, mut fx: Vec<Fx>) {
+    let csv = s.importer.found.csv
+    let table = if s.importer.table.is_empty() { s.importer.name.trim().clone() } else { s.importer.table.clone() }
+    let schema = s.importer.schema.clone()
+    s.importer.running = false
+    s.importer.key = .None
+    let what = if csv { if r.done == 1 { "row" } else { "rows" } } else if r.done == 1 { "statement" } else { "statements" }
+    if !r.error.is_empty() {
+        let why = if r.error.ends_with(".") { r.error.clone() } else { "${r.error}." }
+        s.importer.error = if r.kept { "$why The first ${grouped(r.done)} $what before that stay in the database." } else { "$why Nothing was changed." }
+        s.overlay = .Import
+        if !r.kept { return }
+    } else {
+        s.overlay = .None
+        s.toast(if csv { "Imported ${grouped(r.done)} $what into $table" } else { "Ran ${grouped(r.done)} $what" }, .Good)
+    }
+    // A script can have made or changed anything.
+    if !csv || s.importer.table.is_empty() { ask(mut s, c, .Catalog { schema: s.conns[c].schema() }, mut fx) }
+    for t in 0..s.conns[c].tabs.len() {
+        let tab = s.conns[c].tabs[t]
+        if tab.kind is .Table && !tab.dirty() && (!csv || (tab.table == table && tab.schema == schema)) { describe_tab(mut s, c, t, mut fx) }
+    }
+    if csv && r.error.is_empty() && schema == s.conns[c].schema() && s.cur == .Some(c) { open_table(mut s, c, table, .Table, .None, mut fx) }
+}
+
 // ---- answers from the workers
 
 pub fn on_reply(mut s: State, move r: Reply, mut fx: Vec<Fx>) {
@@ -1030,7 +1179,7 @@ pub fn on_reply(mut s: State, move r: Reply, mut fx: Vec<Fx>) {
     let found: Option<u64> = .None
     for i in 0..s.conns.len() { if s.conns[i].slot == r.slot && s.conns[i].gen == r.gen { found = .Some(i) } }
     let .Some(c) = found else { return }
-    if !(r.body is .Reconnected { .. }) && s.conns[c].queued > 0 { s.conns[c].queued -= 1 }
+    if !(r.body is .Reconnected { .. } | .ImportOn { .. } | .ImportAt { .. }) && s.conns[c].queued > 0 { s.conns[c].queued -= 1 }
     match move r.body {
         .Connected { key, catalog } => {
             s.conns[c].phase = .Ready
@@ -1039,6 +1188,16 @@ pub fn on_reply(mut s: State, move r: Reply, mut fx: Vec<Fx>) {
             s.conns[c].catalog = move catalog
         }
         .ConnectFailed { error } => { s.conns[c].phase = .Failed; s.conns[c].error = error.clone() }
+        .Looked { found, info } => if s.importer.gen == s.conns[c].gen && s.importer.reading {
+            s.importer.reading = false
+            s.importer.header = found.header
+            s.importer.found = move found
+            s.importer.info = move info
+            s.importer.into = match_columns(s.importer)
+        }
+        .ImportOn { key } => s.importer.key = .Some(key)
+        .ImportAt { bytes } => s.importer.at = bytes
+        .Imported(done) => on_imported(mut s, c, done, mut fx)
         .Reconnected { key } => { s.conns[c].key = key; s.toast("Reconnected to ${s.conns[c].profile.name}", .Good) }
         .Catalog { catalog } => s.conns[c].catalog = move catalog
         .CatalogFailed { error } => s.toast("Couldn't load the tables: $error", .Bad)

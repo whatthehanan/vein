@@ -68,6 +68,12 @@ pub fn script(s: State, part: str) -> Vec<Msg> {
         "cell" => [click(3, 330.0, 1), .EditCell]
         "top" => [.Grid(.Wheel { dx: 0.0, dy: -999999.0 }, 0.0, 0.0)]
         "first" => [.OpenObject(0)]
-        name => if name.starts_with("db:") { [.PickSchema(slice_text(name, 3, name.len()))] } else { [object(s, name)] }
+        "importgo" => [.ImportGo]
+        "nohead" => [.ImportHeader]
+        "intomenu" => [.OpenMenu(Menu { what: .Into(1), x: 640.0, y: 330.0 })]
+        // "csv:PATH" goes into the open table, or a new one when none is open.
+        name => if name.starts_with("csv:") { [.ImportFile { path: slice_text(name, 4, name.len()), csv: true, table: if s.here() is .Some((c, t)) { s.conns[c].tabs[t].table.clone() } else { "" } }] }
+            else if name.starts_with("sql:") { [.ImportFile { path: slice_text(name, 4, name.len()), csv: false, table: "" }] }
+            else if name.starts_with("db:") { [.PickSchema(slice_text(name, 3, name.len()))] } else { [object(s, name)] }
     }
 }

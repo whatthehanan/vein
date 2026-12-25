@@ -45,6 +45,8 @@ Then press ⌘O to open a SQLite file, or ⌘N to connect to a server.
 - Edits, new rows and deletions are staged and shown in color until you commit. They are applied in one transaction, so if one fails, none are kept.
 - Right-click rows, columns, tabs and tables for what you can do with them.
 - Copy or export as CSV, JSON, SQL `INSERT` or Markdown.
+- Import CSV into a table, matching columns by name, or as a new table. If a row doesn't fit, Vein names its line and keeps none of them.
+- Run an SQL file, including dumps from `pg_dump`, `mysqldump`, `mariadb-dump` and `sqlite3`. Vein first says how many statements it has, whether any drop something, and whether a failure can be undone.
 
 ### Write SQL
 
@@ -99,6 +101,8 @@ Before you do, know that the client can read **every** connection saved in Vein,
 - IPv4 only.
 - Only tables with a primary key can be edited.
 - A query shows its first 5,000 rows.
+- Files to import have to be UTF-8 text of at most 1 GB. Make a `mysqldump` of binary data with `--hex-blob`.
+- MySQL can't undo everything a dump does, so one that fails halfway leaves its first part behind. Vein says so before you run it.
 - Text boxes and the Structure and DDL views have no right-click menu yet.
 
 ## Build from source

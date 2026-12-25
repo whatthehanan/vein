@@ -1,0 +1,90 @@
+/// Reading files to import.
+namespace vein
+
+priv fn rows_of(text: str) -> Vec<Vec<Option<str>>> {
+    let b: [u8] = text
+    let at = 0u64
+    let sep = csv_sep(b, 0)
+    let out: Vec<Vec<Option<str>>> = []
+    loop { csv_skip(b, mut at); if at >= b.len() { return out }; out.push(csv_row(b, mut at, sep)) }
+}
+
+priv fn script_parts(sql: str, engine: Engine) -> Vec<str> {
+    let b: [u8] = sql
+    let s = Script {}
+    let out: Vec<str> = []
+    loop { let .Some(p) = s.next(b, engine) else { return out }; out.push(slice_text(sql, p.from, p.to)) }
+}
+
+test "csv: quotes, line breaks, empty cells and every line ending" {
+    let r = rows_of("a,b,c\r\n1,\"x, \"\"y\"\"\nz\",\r\n\r\n2,\"\",é")
+    assert r.len() == 3
+    assert r[1][1] == .Some("x, \"y\"\nz") && r[1][2] is .None
+    assert r[2][1] == .Some("") && r[2][2] == .Some("é")
+    assert rows_of("a;b\n1,5;2\n")[1][0] == .Some("1,5")
+    assert rows_of("a\tb\n1\t2\n")[1].len() == 2
+    assert rows_of("name\nx\n")[1].len() == 1
+}
+
+test "csv: what Vein exports comes back the same" {
+    let set = ResultSet { cols: [Column { name: "a" }, Column { name: "b" }], rows: [[.Some("1"), .None], [.Some(""), .Some("q\"\n,;")], [.Some(" x "), .Some("é")]] }
+    let r = rows_of(to_csv(set, [0, 1, 2], ",", true))
+    assert r.len() == 4
+    for y in 0..3u64 { for x in 0..2u64 { assert r[y + 1][x] == set.rows[y][x] } }
+}
+
+test "types are only guessed when nothing is lost" {
+    assert guess(.Some("12")) is .Int && guess(.Some("-1.50")) is .Real && guess(.Some("0.5")) is .Real && guess(.Some("0")) is .Int
+    for s in ["007", "1e5", "12345678901234567890", "1.", "2024-01-01", "", "-"] { assert guess(.Some(s.clone())) is .Text }
+    assert guess(.None).wider(.Int) is .Int && Guess.Int.wider(.Real) is .Real
+    assert looks_like_header([.Some("id"), .Some("name")]) && !looks_like_header([.Some("id"), .Some("7")]) && !looks_like_header([.Some("a"), .Some("a")])
+}
+
+test "an empty cell becomes what its column can take" {
+    let n = ColumnInfo { name: "n", ty: "int" }
+    let t = ColumnInfo { name: "t", ty: "varchar(9)", nullable: false }
+    assert cell_sql(.None, n, true, .Mysql) == "NULL" && cell_sql(.Some(""), n, true, .Mysql) == "NULL"
+    assert cell_sql(.None, t, true, .Mysql) == "''"
+    assert cell_sql(.None, ColumnInfo { name: "id", ty: "int", nullable: false }, true, .Postgres) == "DEFAULT"
+    assert cell_sql(.Some("it's \\"), t, true, .Mysql) == "'it''s \\\\'"
+    assert cell_sql(.Some("1; drop"), n, true, .Postgres) == "'1; drop'"
+}
+
+test "scripts split the way the servers' own tools do" {
+    let my = "/*!40101 SET NAMES utf8 */;\n-- a; b\n# c;\nINSERT INTO `t;` VALUES ('a;\\';', \";\");\nDELIMITER ;;\n/*!50003 CREATE*/ /*!50003 TRIGGER x BEFORE INSERT ON t FOR EACH ROW BEGIN SET @a = 1; END */;;\nDELIMITER ;\nselect 5--3;"
+    let p = script_parts(my, .Mysql)
+    assert p.len() == 4
+    assert p[0] == "/*!40101 SET NAMES utf8 */" && p[1].ends_with("\";\")") && p[2].ends_with("END */") && p[3] == "select 5--3"
+    let lite = "PRAGMA foreign_keys=OFF; create trigger t after insert on a begin update a set x = case when 1 then 2 end; delete from b; end; select 1"
+    assert script_parts(lite, .Sqlite).len() == 3
+    let pg = "create function f() returns int as $$$$ begin; return 1; end $$$$ language plpgsql;\nselect E'it\\'s;' || 'a\\';\nselect 2;"
+    assert script_parts(pg, .Postgres).len() == 3
+    let proc = "create procedure p() begin if 1 then select 1; end if; case 1 when 1 then select 2; end case; end; select 3"
+    assert script_parts(proc, .Mysql).len() == 2
+}
+
+test "COPY rows are found, and read back as they were written" {
+    let sql = "\\restrict abc\nCOPY public.t (id, \"a b\") FROM stdin;\n1\tx\\ty\\\\\\n;\n2\t\\N\n\\.\n\nSELECT 1;\n\\unrestrict abc\n"
+    let b: [u8] = sql
+    let s = Script {}
+    let _ = s.next(b, .Postgres)
+    let .Some(p) = s.next(b, .Postgres) else { assert false; return }
+    assert p.kind is .Copy && copy_target(slice_text(sql, p.from, p.to)) == .Some("public.t (id, \"a b\")")
+    assert slice_text(sql, p.rows_from, p.rows_to) == "1\tx\\ty\\\\\\n;\n2\t\\N\n"
+    assert copy_cells(b"1\tx\\ty\\\\\\n;\t\\N\t\t\\101") == [.Some("1"), .Some("x\ty\\\n;"), .None, .Some(""), .Some("A")]
+    let .Some(q) = s.next(b, .Postgres) else { assert false; return }
+    assert slice_text(sql, q.from, q.to) == "SELECT 1"
+    let plan = plan_script(b, 0, .Postgres)
+    assert plan.statements == 2 && plan.whole && plan.problem.is_empty()
+}
+
+priv fn plan_of(sql: str, e: Engine) -> ScriptPlan { let b: [u8] = sql; plan_script(b, 0, e) }
+
+test "a plan says what can't be undone" {
+    assert plan_of("insert into t values (1); update t set a = 2", .Mysql).whole
+    assert !plan_of("create table t (a int)", .Mysql).whole && plan_of("create table t (a int)", .Postgres).whole
+    assert !plan_of("begin; select 1; commit", .Sqlite).whole && !plan_of("create index concurrently i on t (a)", .Postgres).whole
+    assert plan_of("drop table a; alter table b drop column c; select 1", .Sqlite).drops == 2
+    assert plan_of("select 1;\n\\connect other\n", .Postgres).problem.contains("Line 2")
+    assert plan_of("-- nothing\n", .Sqlite).problem != ""
+}

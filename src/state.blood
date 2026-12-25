@@ -74,9 +74,31 @@ pub struct Form {
     pub note: str = ""
 }
 
-@derive(Copy, Eq) pub enum MenuOf { Schemas, FilterCol(u64), FilterOp(u64), Export, Profile(u64), Rows, Head(u64), Object(u64), Conn, Tab(u64), Saved(u64), Past(u64), Sql }
+@derive(Copy, Eq) pub enum MenuOf { Schemas, FilterCol(u64), FilterOp(u64), Export, Profile(u64), Rows, Head(u64), Object(u64), Conn, Into(u64), Tab(u64), Saved(u64), Past(u64), Sql }
 
 pub struct Menu { pub what: MenuOf, pub x: f32, pub y: f32 }
+
+/// The import dialog.
+pub struct Importer {
+    /// Which connection it is for, see `Conn.gen`.
+    pub gen: u64 = 0
+    pub schema: str = ""
+    /// The table that gets the rows, or "" for a new one named `name`.
+    pub table: str = ""
+    pub name: str = ""
+    pub found: Found = Found {}
+    pub info: TableInfo = TableInfo {}
+    pub reading: bool = false
+    pub header: bool = false
+    pub nulls: bool = true
+    /// For each column of the file, the column of the table it goes to.
+    pub into: Vec<Option<u64>> = []
+    pub running: bool = false
+    pub stopping: bool = false
+    pub at: u64 = 0
+    pub key: Option<CancelKey> = .None
+    pub error: str = ""
+}
 
 /// Something waiting for a yes.
 pub enum Pending {
@@ -101,6 +123,7 @@ pub enum Overlay {
     /// Editing one cell's full text.
     Value { row: u64, col: u64 }
     SaveAs { name: str }
+    Import
     Shortcuts
 }
 
@@ -125,6 +148,7 @@ pub struct State {
     /// Contents of the connection form and the large value editor while they are open.
     pub form: Form = Form {}
     pub value: Editor = Editor {}
+    pub importer: Importer = Importer {}
     pub side: Side = .Tables
     pub inspector: bool = false
     pub sidebar_w: f32 = 232.0
@@ -177,6 +201,9 @@ pub enum Msg {
     OpenText(str), OpenSaved(u64), ForgetSaved(str), ClearHistory
     FlipInspector, FlipTheme, Palette, PaletteText(str), PaletteMove(i64), PaletteGo(Option<u64>), Shortcuts
     Export(Format), CopyAs(Format), CopyCell, CopyValues, CopyRows, CopyColumn(u64), CopyText(str), PasteCell(str)
+    /// Chooses a file: CSV or a script, and for CSV the table it goes into, or "" for a new one.
+    Import(bool, str), ImportFile { path: str, csv: bool, table: str }
+    ImportName(str), ImportHeader, ImportNulls, ImportInto(u64, Option<u64>), ImportGo, ImportStop
 }
 
 /// Work the window loop does on the state's behalf.
@@ -194,6 +221,7 @@ pub enum Fx {
     LoadPassword { id: str }
     ChooseFile { into: Option<FormField> }
     WriteFile { name: str, ext: str, text: str }
+    ChooseImport { csv: bool, table: str }
     Quit
 }
 
@@ -317,6 +345,10 @@ pub fn State.menu_entries(s: State, what: MenuOf) -> Vec<Entry> {
         .Export => {
             for f in [Format.Csv, Format.Json, Format.Sql, Format.Markdown] { out.push(Entry { label: "Save as ${f.label()}…", icon: "square.and.arrow.down", msg: .Export(f) }) }
             for f in [Format.Csv, Format.Json, Format.Sql, Format.Markdown] { out.push(Entry { label: "Copy as ${f.label()}", icon: "doc.on.doc", msg: .CopyAs(f), split: f is .Csv }) }
+            if s.here() is .Some((c, t)) {
+                let tab = s.conns[c].tabs[t]
+                if tab.kind is .Table && tab.object is .Table && !s.conns[c].profile.read_only { out.push(Entry { label: "Import CSV…", icon: "square.and.arrow.up", msg: .Import(true, tab.table.clone()), split: true }) }
+            }
         }
         .Profile(i) => {
             if i >= s.saved.profiles.len() { return out }
@@ -369,6 +401,15 @@ pub fn State.menu_entries(s: State, what: MenuOf) -> Vec<Entry> {
             out.push(Entry { label: "Copy column values", icon: "doc.on.doc", msg: .CopyColumn(i) })
             out.push(Entry { label: "Fit width", icon: "arrow.left.and.right", msg: .FitCol(i), split: true })
         }
+        .Into(i) => {
+            let m = s.importer
+            if i >= m.into.len() { return out }
+            out.push(Entry { label: "Leave out", icon: "minus.circle", msg: .ImportInto(i, .None), checked: m.into[i] is .None })
+            for k in 0..m.info.columns.len() {
+                if m.info.columns[k].extra.contains("generated") && !m.info.columns[k].extra.contains("default_generated") { continue }
+                out.push(Entry { label: m.info.columns[k].name.clone(), note: std.text.ascii_lower_str(m.info.columns[k].ty), msg: .ImportInto(i, .Some(k)), checked: m.into[i] == .Some(k), split: k == 0 })
+            }
+        }
         .Tab(i) => {
             let .Some(c) = s.cur else { return out }
             if i >= s.conns[c].tabs.len() { return out }
@@ -412,6 +453,7 @@ pub fn State.menu_entries(s: State, what: MenuOf) -> Vec<Entry> {
             out.push(Entry { label: "Query this", icon: "terminal", msg: .OpenText("SELECT *\nFROM $full\nLIMIT 100;") })
             out.push(Entry { label: "Copy name", icon: "doc.on.doc", msg: .CopyText(name.clone()) })
             if !s.conns[c].profile.read_only {
+                if !(s.conns[c].catalog.objects[i].kind is .View) { out.push(Entry { label: "Import CSV…", icon: "square.and.arrow.up", msg: .Import(true, name.clone()) }) }
                 // These only write the statement. Nothing runs until the person runs it.
                 out.push(Entry { label: "Write DROP statement", icon: "trash", danger: true, split: true, msg: .OpenText("DROP ${if s.conns[c].catalog.objects[i].kind is .View { "VIEW" } else { "TABLE" }} $full;") })
             }
@@ -420,6 +462,10 @@ pub fn State.menu_entries(s: State, what: MenuOf) -> Vec<Entry> {
             let .Some(c) = s.cur else { return out }
             out.push(Entry { label: "New query", note: "⌘T", icon: "terminal", msg: .NewQuery })
             out.push(Entry { label: "Refresh", note: "⌘R", icon: "arrow.clockwise", msg: .Refresh })
+            if !s.conns[c].profile.read_only {
+                out.push(Entry { label: "Import CSV as a new table…", icon: "square.and.arrow.up", msg: .Import(true, ""), split: true })
+                out.push(Entry { label: "Run an SQL file…", icon: "doc.text", msg: .Import(false, "") })
+            }
             out.push(Entry { label: "Edit connection…", icon: "pencil", msg: .EditProfile(s.conns[c].profile.id.clone()) })
             out.push(Entry { label: "Disconnect", icon: "eject", msg: .CloseConn, danger: true, split: true })
         }
@@ -437,6 +483,10 @@ pub fn State.palette_entries(s: State, text: str) -> Vec<Entry> {
         }
         all.push(Entry { label: "New query", note: "⌘T", icon: "terminal", msg: .NewQuery })
         all.push(Entry { label: "Refresh", note: "⌘R", icon: "arrow.clockwise", msg: .Refresh })
+        if !s.conns[c].profile.read_only {
+            all.push(Entry { label: "Import CSV as a new table", icon: "square.and.arrow.up", msg: .Import(true, "") })
+            all.push(Entry { label: "Run an SQL file", icon: "doc.text", msg: .Import(false, "") })
+        }
         all.push(Entry { label: "Toggle row details", note: "⌘I", icon: "sidebar.right", msg: .FlipInspector })
         for n in s.conns[c].catalog.schemas { if n != s.conns[c].catalog.schema { all.push(Entry { label: n.clone(), note: "Switch database", icon: "cylinder", msg: .PickSchema(n.clone()) }) } }
         all.push(Entry { label: "Disconnect", note: s.conns[c].profile.name.clone(), icon: "eject", msg: .CloseConn })

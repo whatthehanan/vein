@@ -71,6 +71,12 @@ fn perform(mut s: State, move first: Vec<Fx>, boxes: Vec<std.sync.Channel<Req>>,
                         .None => open_path(mut s, paths[0], mut fx)
                     } } }
                 }
+                .ChooseImport { csv, table } => {
+                    let title = if !csv { "Run an SQL file" } else if table.is_empty() { "Import CSV as a new table" } else { "Import CSV into $table" }
+                    let kinds: Vec<str> = if csv { ["csv", "tsv", "txt"] } else { ["sql", "dump", "txt"] }
+                    let got = try { ui.desktop.open_files(ui.desktop.OpenFileOptions { title: .Some(title), allowed_extensions: move kinds })? } catch { _ => Option<Vec<str>>.None }
+                    if got is .Some(paths) { if paths.len() > 0 { update(mut s, .ImportFile { path: paths[0].clone(), csv, table: table.clone() }, mut fx) } }
+                }
                 .WriteFile { name, ext, text } => {
                     let to = try { ui.desktop.save_file(ui.desktop.SaveFileOptions { title: .Some("Export"), default_name: .Some(name.clone()), allowed_extensions: [ext.clone()] })? } catch { _ => Option<str>.None }
                     if to is .Some(path) {

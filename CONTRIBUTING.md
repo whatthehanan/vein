@@ -100,7 +100,7 @@ Every click, key press and database reply becomes a message. `update` changes th
 | --- | --- |
 | `main` | The window, the worker threads and every side effect |
 | `state`, `update` | Everything the window shows, and how each message changes it |
-| `view`, `view_tabs`, `view_grid`, `view_editor`, `view_over` | Drawing. `view_over` has menus, dialogs and the ⌘K palette |
+| `view`, `view_tabs`, `view_grid`, `view_editor`, `view_over`, `view_import` | Drawing. `view_over` has menus, dialogs and the ⌘K palette |
 | `theme` | Colors and shared building blocks |
 | `grid`, `browse` | Rows and staged edits, and the SQL for filters, sorting and pages |
 | `edit`, `sqltext`, `complete` | The editor's text, SQL parsing and formatting, autocomplete |
@@ -109,6 +109,7 @@ Every click, key press and database reply becomes a message. `update` changes th
 | `sqlite`, `mysql` | Database drivers. PostgreSQL uses Blood's `pg` package from `session` |
 | `store` | The settings file and the Keychain |
 | `export` | CSV, JSON, SQL and Markdown |
+| `import`, `load` | Reading CSV files and SQL scripts, and running them |
 | `mcp`, `mcp_server` | MCP messages, and the server behind `vein mcp` |
 
 [`native/right_click_mac.m`](native/right_click_mac.m) passes right clicks on to the app, which Blood's window doesn't do yet.
