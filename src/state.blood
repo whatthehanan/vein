@@ -85,6 +85,8 @@ pub enum Pending {
     CloseTab { at: u64 }
     CloseConn
     Quit
+    /// Quit even though the open queries couldn't be saved.
+    QuitAnyway
     Forget { name: str }
 }
 
@@ -110,6 +112,10 @@ pub struct Toast { pub id: u64, pub text: str, pub tone: Tone, pub until: u64 }
 
 pub struct State {
     pub saved: Saved = Saved {}
+    /// The query tabs of every connection, open or not, as last collected by `keep_tabs`.
+    pub kept: Vec<KeptTabs> = []
+    /// `tabs_mark` when they were last written to disk.
+    pub kept_mark: u64 = 0
     pub conns: Vec<Conn> = []
     /// The open connection on screen, or the home screen.
     pub cur: Option<u64> = .None
@@ -156,7 +162,7 @@ pub enum Gr {
 }
 
 pub enum Msg {
-    Nop, Tick, Quit, FocusNow, Released
+    Nop, Tick, KeepTabs, Quit, FocusNow, Released
     Home, PickConn(u64), OpenProfile(str), NewProfile, EditProfile(str), CloneProfile(str), RemoveProfile(str), CloseConn, Reconnect, OpenFile
     Field(FormField, str), PickEngine(u64), PickColor(u64), FlipTls, FlipReadOnly, FlipCreate, FormBrowse, FormTest, FormSave(bool)
     Dismiss, Yes, OpenMenu(Menu), PickMenu(u64), HeadMenu(f32, f32, f32), FieldMenu(u64, f32, f32), ConnMenu(u64, f32, f32), EditorMenu { line: u64, col: u64, x: f32, y: f32 }
@@ -180,6 +186,8 @@ pub enum Fx {
     Copy { text: str }
     Paste { editor: bool, w: f32, h: f32 }
     Persist
+    /// Writes the kept query tabs, and then quits if asked to.
+    KeepTabs { quit: bool }
     KeepPassword { id: str, password: str }
     LoadPassword { id: str }
     ChooseFile { form: bool }
@@ -208,6 +216,34 @@ pub fn State.waiting(s: State) -> bool {
     if s.form.testing { return true }
     for c in s.conns { if c.queued > 0 { return true } }
     false
+}
+
+/// Changes whenever the open query tabs do: their number, their order, their names or their text.
+pub fn State.tabs_mark(s: State) -> u64 {
+    let m = 0u64
+    for c in s.conns {
+        for t in c.tabs {
+            // Ids are never reused, so renaming is the only change they and the revision miss.
+            if t.kind is .Query { m = (m * 31 + t.id * 7 + t.editor.rev * 3 + t.saved_as.len()) % 1_000_000_007 }
+        }
+    }
+    m
+}
+
+/// Collects the query tabs of the open connections. What was kept for the others stays.
+pub fn State.keep_tabs(mut s: State) {
+    for c in s.conns {
+        let one = KeptTabs { profile: c.profile.id.clone() }
+        for i in 0..c.tabs.len() {
+            let t = c.tabs[i]
+            if !(t.kind is .Query) || (t.saved_as.is_empty() && t.editor.text.trim().is_empty()) { continue }
+            if i <= c.active { one.active = one.tabs.len() }
+            one.tabs.push(KeptTab { title: t.title.clone(), saved_as: t.saved_as.clone(), sql: t.editor.text.clone(), caret: t.editor.caret })
+        }
+        let id = c.profile.id.clone()
+        s.kept.retain(|k| k.profile != id)
+        if one.tabs.len() > 0 { s.kept.push(move one) }
+    }
 }
 
 pub fn Conn.schema(c: Conn) -> str { c.catalog.schema.clone() }

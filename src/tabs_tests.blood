@@ -1,0 +1,117 @@
+/// Query tabs come back after quitting, disconnecting or a failed connection.
+namespace vein
+
+priv fn does(mut s: State, move m: Msg) -> Vec<Fx> {
+    let fx: Vec<Fx> = []
+    update(mut s, move m, mut fx)
+    fx
+}
+
+priv fn started(move kept: Vec<KeptTabs>) -> State {
+    State { saved: Saved { profiles: [Profile { id: "a", name: "A" }, Profile { id: "b", name: "B" }] }, kept: move kept }
+}
+
+/// Two queries on connection "a", with the first one on screen.
+priv fn two_queries() -> State {
+    let s = started([])
+    does(mut s, .OpenProfile("a"))
+    does(mut s, .OpenText("select 'é'"))
+    does(mut s, .OpenText("select 2"))
+    does(mut s, .PickTab(0))
+    move s
+}
+
+test "unsaved SQL survives quitting" {
+    let s = two_queries()
+    let fx = does(mut s, .Quit)
+    let kept = false
+    for f in fx { if f is .KeepTabs { quit } { if quit { kept = true } } }
+    assert kept
+    let next = started(s.kept.clone())
+    assert next.conns.len() == 0
+    does(mut next, .OpenProfile("a"))
+    assert next.conns[0].tabs.len() == 2
+    assert next.conns[0].tabs[0].editor.text == "select 'é'" && next.conns[0].tabs[1].editor.text == "select 2"
+    assert next.conns[0].active == 0
+    assert next.conns[0].tabs[0].id != next.conns[0].tabs[1].id
+    assert !next.conns[0].tabs[0].running && !next.conns[0].tabs[0].ran
+    does(mut next, .OpenProfile("b"))
+    assert next.conns[1].tabs.len() == 0
+}
+
+test "quitting past staged edits still keeps the queries" {
+    let s = two_queries()
+    let t = Tab { id: 99, kind: .Table, title: "people" }
+    t.grids[0].added = 1
+    s.conns[0].tabs.push(move t)
+    does(mut s, .Quit)
+    assert s.overlay is .Confirm(_) && s.kept.len() == 0
+    does(mut s, .Yes)
+    // The table tab isn't kept.
+    assert s.kept.len() == 1 && s.kept[0].tabs.len() == 2
+}
+
+test "a closed tab stays closed, and an empty one isn't kept" {
+    let s = two_queries()
+    does(mut s, .CloseTab(0))
+    does(mut s, .NewQuery)
+    does(mut s, .Quit)
+    assert s.kept[0].tabs.len() == 1 && s.kept[0].tabs[0].sql == "select 2"
+    does(mut s, .CloseTab(0))
+    does(mut s, .Quit)
+    assert s.kept.len() == 0
+}
+
+test "disconnecting, or never getting connected, keeps the queries" {
+    let s = two_queries()
+    does(mut s, .CloseConn)
+    assert s.conns.len() == 0 && s.kept.len() == 1
+    does(mut s, .OpenProfile("a"))
+    s.conns[0].phase = .Failed
+    does(mut s, .CloseConn)
+    does(mut s, .OpenProfile("a"))
+    assert s.conns[0].tabs.len() == 2
+}
+
+test "work on one connection leaves another's kept queries alone" {
+    let s = started([KeptTabs { profile: "b", tabs: [KeptTab { title: "Query 1", sql: "select 3" }] }])
+    does(mut s, .OpenProfile("a"))
+    does(mut s, .OpenText("select 1"))
+    does(mut s, .KeepTabs)
+    assert s.kept.len() == 2
+}
+
+test "removing a connection forgets its queries" {
+    let s = two_queries()
+    does(mut s, .RemoveProfile("a"))
+    does(mut s, .Yes)
+    assert s.kept.len() == 0
+}
+
+test "typing, naming and closing are noticed" {
+    let s = two_queries()
+    let a = s.tabs_mark()
+    does(mut s, .Editor(.Text("x"), 900.0, 600.0))
+    let b = s.tabs_mark()
+    assert a != b
+    s.conns[0].tabs[0].saved_as = "mine"
+    let c = s.tabs_mark()
+    assert b != c
+    does(mut s, .CloseTab(1))
+    assert s.tabs_mark() != c
+}
+
+test "kept tabs survive the disk, and a damaged file is set aside" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("VEIN_HOME", "/v")])?) } {
+        let s = two_queries()
+        s.keep_tabs()
+        assert store_tabs(s.kept) == ""
+        let (back, note) = load_tabs()
+        assert note == "" && back == s.kept
+        let path = std.path.join(data_dir(), "tabs.json")
+        std.sys.write_text(path, "{oops")?
+        let (none, bad) = load_tabs()
+        assert none.len() == 0 && bad.contains("copy")
+        assert std.sys.Fs.read_text("$path.damaged")? == "{oops"
+    }
+}

@@ -1,5 +1,6 @@
 /// What Vein remembers between launches: connections, query history and saved queries, as JSON in
-/// ~/Library/Application Support/Vein. Passwords go to the Keychain instead.
+/// ~/Library/Application Support/Vein. Open query tabs have a file of their own, because they are
+/// written while the person types. Passwords go to the Keychain instead.
 namespace vein
 
 pub const KEYCHAIN_SERVICE: str = "Vein"
@@ -29,6 +30,23 @@ pub struct Saved {
     pub light: bool = false
 }
 
+/// A query tab as it is kept between launches. Its results are not.
+@derive(Eq, std.Json)
+pub struct KeptTab {
+    pub title: str = ""
+    pub saved_as: str = ""
+    pub sql: str = ""
+    pub caret: u64 = 0
+}
+
+/// The query tabs of one connection.
+@derive(Eq, std.Json)
+pub struct KeptTabs {
+    pub profile: str = ""
+    pub active: u64 = 0
+    pub tabs: Vec<KeptTab> = []
+}
+
 pub fn data_dir() -> str needs { std.sys.Env } {
     if std.sys.Env.var("VEIN_HOME") is .Some(d) { return d }
     std.path.join(std.sys.Env.var("HOME") ?? "/tmp", "Library/Application Support/Vein")
@@ -54,6 +72,28 @@ pub fn store_saved(s: Saved) -> str needs { std.sys.Env, std.sys.Fs } {
         std.sys.Fs.write_atomic(std.path.join(dir, "vein.json"), std.bytes.of_str(std.json.encode(s)))?
         ""
     } catch { e => "Couldn't save settings: $e" }
+}
+
+/// Loads the query tabs that were open. As with the settings, a damaged file is set aside.
+pub fn load_tabs() -> (Vec<KeptTabs>, str) needs { std.sys.Env, std.sys.Fs } {
+    let path = std.path.join(data_dir(), "tabs.json")
+    if !(std.sys.Fs.exists(path) ?? false) { return ([], "") }
+    let text = std.sys.Fs.read_text(path) catch { _ => return ([], "Couldn't read $path.") }
+    let kept: Vec<KeptTabs> = std.json.decode<Vec<KeptTabs>>(text) catch { _ => {
+        let aside = "$path.damaged"
+        std.sys.write_text(aside, text) ?? ()
+        return ([], "Your open queries couldn't be read. A copy is at $aside.")
+    } }
+    (move kept, "")
+}
+
+pub fn store_tabs(kept: Vec<KeptTabs>) -> str needs { std.sys.Env, std.sys.Fs } {
+    let dir = data_dir()
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write_atomic(std.path.join(dir, "tabs.json"), std.bytes.of_str(std.json.encode(kept)))?
+        ""
+    } catch { e => "Couldn't save your open queries: $e" }
 }
 
 pub fn Saved.remember(mut s: Saved, move item: HistoryItem) {

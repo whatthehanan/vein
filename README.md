@@ -55,6 +55,7 @@ Then press ⌘O to open a SQLite file, or ⌘N to connect to a server.
 - Stop a slow query without freezing the window.
 - Vein asks before it runs a `DROP`, a `TRUNCATE`, or a `DELETE` or `UPDATE` without `WHERE`.
 - Saved queries, and a history of what you ran.
+- Open queries are kept when you disconnect or quit, and come back when you next connect.
 
 ### Connections
 
@@ -131,7 +132,7 @@ macOS may ask again about your saved passwords after each build, because the app
 
 ## Your data
 
-Vein keeps its connections, saved queries, theme and last 500 queries in `~/Library/Application Support/Vein/vein.json`. That file is plain text, so any secret you type into a query ends up in it. Passwords for connections go to the Keychain instead.
+Vein keeps its connections, saved queries, theme and last 500 queries in `~/Library/Application Support/Vein/vein.json`. That file is plain text, so any secret in a query you run ends up in it. The query tabs you have open are kept the same way in `tabs.json` next to it, whether or not you ran them, until you close them. Passwords for connections go to the Keychain instead.
 
 Vein only connects to the databases you add. It has no telemetry and doesn't check for updates.
 
