@@ -68,6 +68,18 @@ docker run --rm -p 127.0.0.1:33972:5432 -e POSTGRES_PASSWORD=veintest -e POSTGRE
 
 Its variable is `127.0.0.1:33972:postgres:veintest:vein`.
 
+The tests for encrypted connections and SSH tunnels need more, and are also skipped without it:
+
+| Variable | What it is |
+| --- | --- |
+| `VEIN_TEST_CA` | The CA file that signed the servers' certificates. They must be valid for the host you use, but not for `0.0.0.0` |
+| `VEIN_TEST_MYSQL_TLS`, `VEIN_TEST_PG_TLS` | Servers with TLS on, in the same form as above |
+| `VEIN_TEST_SSH` | `host:port:user:keyfile` of an SSH server that allows forwarding |
+| `VEIN_TEST_MYSQL_FAR`, `VEIN_TEST_PG_FAR` | Databases that only that SSH server can reach |
+| `VEIN_SSH_CONFIG` | An SSH config to use instead of your own, which should set `UserKnownHostsFile` |
+
+Tests run at the same time, so give each variable its own database.
+
 ### See a screen without clicking
 
 `--shot` puts the app in a scripted state, and `--headless-render` saves it as an image without opening a window:
@@ -93,6 +105,7 @@ Every click, key press and database reply becomes a message. `update` changes th
 | `grid`, `browse` | Rows and staged edits, and the SQL for filters, sorting and pages |
 | `edit`, `sqltext`, `complete` | The editor's text, SQL parsing and formatting, autocomplete |
 | `worker`, `session` | One thread per connection, and one interface over all the databases |
+| `link`, `tunnel` | TLS for MySQL, and SSH tunnels |
 | `sqlite`, `mysql` | Database drivers. PostgreSQL uses Blood's `pg` package from `session` |
 | `store` | The settings file and the Keychain |
 | `export` | CSV, JSON, SQL and Markdown |

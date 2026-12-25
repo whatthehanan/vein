@@ -62,6 +62,8 @@ Then press ⌘O to open a SQLite file, or ⌘N to connect to a server.
 - Up to eight open at once, each with its own tabs and color.
 - Passwords are stored in the macOS Keychain.
 - A read-only switch for each connection.
+- **Require TLS** encrypts the connection and checks the server's certificate, against the ones your Mac trusts or a CA file you choose.
+- **Use an SSH tunnel** reaches a server through another one. It runs the Mac's own `ssh`, so your keys, agent and `~/.ssh/config` work.
 
 ### Shortcuts
 
@@ -91,8 +93,9 @@ Before you do, know that the client can read **every** connection saved in Vein,
 
 ## Limits
 
-- MySQL and MariaDB connections are not encrypted. Use them on your own machine or through an SSH tunnel.
-- PostgreSQL connections are only encrypted if you turn on **Require TLS**. The TLS code comes from Blood and has not been audited.
+- Connections are only encrypted if you turn on **Require TLS** or **Use an SSH tunnel**. The TLS code comes from Blood and has not been audited.
+- TLS needs version 1.3, and a certificate signed by a CA. A MySQL server that made its own certificate needs a tunnel instead.
+- An SSH tunnel can't ask for a password or a passphrase. Use a key, and connect to the server once in Terminal first, so your Mac knows it.
 - IPv4 only.
 - Only tables with a primary key can be edited.
 - A query shows its first 5,000 rows.

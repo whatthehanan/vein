@@ -2,7 +2,7 @@
 /// served by the real worker threads against real databases.
 namespace vein
 
-bundle FlowSys = { DbSys, std.sys.Host }
+bundle FlowSys = { DbSys, std.sys.SystemEnv }
 
 priv fn perform_db(mut s: State, move fx: Vec<Fx>, boxes: Vec<std.sync.Channel<Req>>, pw: str) needs { SqliteSys } {
     for f in fx {

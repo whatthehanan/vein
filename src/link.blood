@@ -1,0 +1,150 @@
+/// The stream a MySQL connection runs on: a socket, or TLS over one.
+namespace vein
+
+/// One of `fd` and `tls` is in use. The vectors hold zero or one.
+pub linear struct Link {
+    priv fd: Vec<std.os.Fd>
+    priv tls: Vec<tls.io.Stream>
+    priv poll: Vec<std.sys.Poller>
+}
+
+pub fn link_over(move fd: std.os.Fd) -> Link {
+    let l = Link { fd: Vec.new_linear<std.os.Fd>(), tls: Vec.new_linear<tls.io.Stream>(), poll: [] }
+    l.fd.push_linear(move fd)
+    l
+}
+
+/// Tries each address of `host` in turn.
+pub fn dial(host: str, port: u16, timeout_s: i64) -> std.os.Fd needs { std.sys.Net, std.sys.Dns } fails { DbError } {
+    let found = std.sys.Dns.resolve(host) catch { e => fail DbError { message: match e {
+        .NotFound { .. } | .InvalidHost { .. } => "There is no host named $host."
+        other => "Couldn't look up $host: ${std.text.show(other)}"
+    } } }
+    let why = "Couldn't connect to $host:$port."
+    for a in found {
+        let ip = std.sys.IpAddr.parse(a) catch { _ => continue }
+        return std.sys.Net.connect(std.sys.SocketAddr.from_ip(ip, port), .Some(std.os.Timespec { sec: timeout_s, nsec: 0 })) catch { e => { why = "Couldn't connect to $host:$port: ${std.text.show(e.kind)}"; continue } }
+    }
+    fail DbError { message: why }
+}
+
+/// The certificates a server's own is checked against: a file you chose, or the Mac's.
+pub fn trust(p: Profile) -> tls.TrustStore needs { DbSys } fails { DbError } {
+    let ca = p.ca.trim()
+    if ca.is_empty() { return tls.TrustStore.system() catch { e => fail DbError { message: tls_why(std.text.show(e)) } } }
+    let pem = std.sys.Fs.read(ca) catch { e => fail DbError { message: "Couldn't read the CA certificate $ca: $e" } }
+    let store = tls.TrustStore.from_pem(pem) catch { _ => fail DbError { message: "$ca isn't a CA certificate in PEM form." } }
+    if store.len() == 0 { fail DbError { message: "$ca has no CA certificate in it." } }
+    store
+}
+
+/// What a TLS failure means for the person who has to fix it.
+pub fn tls_why(e: str) -> str {
+    let own = "Choose the CA certificate that signed it, or use an SSH tunnel instead."
+    if e.contains("UnknownIssuer") { return "The server's certificate isn't signed by anyone this Mac trusts. $own" }
+    if e.contains("CaAsLeaf") || e.contains("NotVersion3") { return "The server uses a certificate it made for itself, which can't be checked. Give it one signed by a CA, or use an SSH tunnel instead." }
+    if e.contains("NameMismatch") { return "The server's certificate is for another host name. Connect with the name on it. If the server made its own certificate, give it one signed by a CA, or use an SSH tunnel instead." }
+    if e.contains("Expired") { return "The server's certificate has expired." }
+    if e.contains("NotYetValid") { return "The server's certificate isn't valid yet." }
+    if e.contains("Alert { code: 70") || e.contains("Alert { code: 40") { return "The server doesn't offer TLS 1.3, which Vein needs. Use an SSH tunnel instead." }
+    "TLS error: $e"
+}
+
+/// Sleeps until the socket can be read or written.
+priv fn tls_wait(mut poll: std.sys.Poller, raw: i32, write: bool, timeout_ns: Option<u64>) needs { std.sys.Poll } fails { DbError } {
+    let events: Vec<std.sys.PollEvent> = []
+    try {
+        std.sys.Poll.modify(mut poll, raw, std.sys.Token { raw: 1 }, std.sys.Interest.of(if write { .Writable } else { .Readable }))?
+        let _ = std.sys.Poll.wait(mut poll, mut events, timeout_ns)?
+    } catch { e => fail link_err(e) }
+}
+
+priv fn link_err(e: std.sys.IoError) -> DbError { DbError { message: "Network error: ${std.text.show(e.kind)}" } }
+
+/// Puts TLS on the socket. The certificate has to be valid for `host`.
+pub fn Link.secure(mut l: Link, host: str, roots: tls.TrustStore, timeout_ns: u64) needs { DbSys } fails { DbError } {
+    let name = tls.ServerName.parse(host.trim()) catch { _ => fail DbError { message: "\"$host\" isn't a name a certificate can be checked against." } }
+    let fresh = std.sys.Random.bytes(32) catch { _ => fail DbError { message: "macOS returned no random bytes, so the connection can't be encrypted." } }
+    let seed: [u8; 32] = [0; 32]
+    for i in 0..32u64 { seed[i] = fresh[i] }
+    let cfg = tls.ClientConfig { server_name: name, roots: roots.clone() }
+    std.sys.Net.set_nonblocking(l.fd[0], true) catch { e => fail link_err(e) }
+    let poll = std.sys.Poll.open() catch { e => fail link_err(e) }
+    l.poll.push(move poll)
+    let raw = l.fd[0].borrow().raw_fd()
+    std.sys.Poll.register(mut l.poll[0], raw, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable)) catch { e => fail link_err(e) }
+    let until = std.sys.Clock.now() + timeout_ns
+    let fd = l.fd.pop_linear() catch { _ => fail DbError { message: "The connection is closed." } }
+    let hs = tls.io.Handshake.client_manual(cfg, move fd, seed, std.sys.Clock.wall())
+    loop {
+        let next = tls.io.Handshake.advance(move hs) catch { e => fail DbError { message: tls_why(std.text.show(e)) } }
+        match move next {
+            .Open { stream } => { l.tls.push_linear(move stream); return }
+            .Waiting { hs: again } => {
+                let now = std.sys.Clock.now()
+                let bad: Option<DbError> = if now >= until { .Some(DbError { message: "The server didn't finish setting up TLS." }) }
+                    else { try { tls_wait(mut l.poll[0], raw, again.wants_write(), .Some(until - now))?; .None } catch { e => .Some(e) } }
+                if bad is .Some(e) { let why = e.message.clone(); tls.io.Handshake.close(move again); fail DbError { message: move why } }
+                hs = move again
+            }
+        }
+    }
+}
+
+pub fn Link.is_tls(l: Link) -> bool { l.tls.len_linear() > 0 }
+
+/// Reads at least one byte onto the end of `into`. 0 means the other side has closed.
+pub fn Link.read_some(mut l: Link, mut into: std.bytes.Bytes, most: u64) -> u64 needs { std.sys.Net, std.sys.Poll } fails { DbError } {
+    if l.fd.len_linear() > 0 { return std.sys.Net.recv_upto(l.fd[0], mut into, most) catch { e => fail link_err(e) } }
+    loop {
+        let s = l.tls.pop_linear() catch { _ => return 0 }
+        let had = into.len()
+        let (next, flow) = tls.io.Stream.read(move s, mut into)
+        let raw = next.borrow_fd().raw_fd()
+        let more = next.wants_write()
+        l.tls.push_linear(move next)
+        match flow {
+            .Ended => return 0
+            .Failed { error } => fail DbError { message: tls_why(std.text.show(error)) }
+            // A session ticket or half a record is news, but not data.
+            .Moved { .. } => if into.len() > had { return into.len() - had }
+            .Blocked => tls_wait(mut l.poll[0], raw, more, .None)?
+        }
+    }
+}
+
+pub fn Link.write_all(mut l: Link, bytes: [u8]) needs { std.sys.Net, std.sys.Poll } fails { DbError } {
+    if l.fd.len_linear() > 0 { std.sys.Net.send(l.fd[0], bytes) catch { e => fail link_err(e) }; return }
+    let at: u64 = 0
+    loop {
+        let s = l.tls.pop_linear() catch { _ => fail DbError { message: "The connection is closed." } }
+        let raw = s.borrow_fd().raw_fd()
+        let blocked = false
+        if at < bytes.len() {
+            let (next, flow) = tls.io.Stream.write(move s, bytes[at..])
+            s = move next
+            match flow {
+                .Moved { n } => at += n
+                .Blocked => blocked = true
+                .Ended => at = bytes.len() + 1
+                .Failed { error } => { l.tls.push_linear(move s); fail DbError { message: tls_why(std.text.show(error)) } }
+            }
+        }
+        let out = s.flush()
+        l.tls.push_linear(move s)
+        if at > bytes.len() { fail DbError { message: "The server closed the connection." } }
+        match out {
+            .Failed { error } => fail DbError { message: tls_why(std.text.show(error)) }
+            .Done => if at == bytes.len() { return }
+            .Pending => blocked = true
+        }
+        if blocked { tls_wait(mut l.poll[0], raw, true, .None)? }
+    }
+}
+
+pub fn link_close(move l: Link) needs { std.sys.Net, std.sys.Poll } {
+    let Link { fd, tls: streams, poll } = move l
+    for p in mut poll { std.sys.Poll.close(mut p) catch { _ => {} } }
+    Vec.drain_with(move fd) { move f => std.sys.Net.close_quiet(move f) }
+    Vec.drain_with(move streams) { move s => { let _ = tls.io.Shutdown.close(tls.io.Stream.shutdown_write(move s)) } }
+}

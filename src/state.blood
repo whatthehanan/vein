@@ -60,7 +60,7 @@ pub struct Conn {
     pub queued: u64 = 0
 }
 
-@derive(Copy, Eq) pub enum FormField { Name, Path, Host, Port, User, Password, Database }
+@derive(Copy, Eq) pub enum FormField { Name, Path, Host, Port, User, Password, Database, Ca, SshHost, SshPort, SshUser, SshKey }
 
 pub struct Form {
     pub profile: Profile = Profile {}
@@ -112,6 +112,8 @@ pub struct Toast { pub id: u64, pub text: str, pub tone: Tone, pub until: u64 }
 
 pub struct State {
     pub saved: Saved = Saved {}
+    /// The home folder, to spell out a leading ~.
+    pub home: str = ""
     /// The query tabs of every connection, open or not, as last collected by `keep_tabs`.
     pub kept: Vec<KeptTabs> = []
     /// `tabs_mark` when they were last written to disk.
@@ -164,7 +166,7 @@ pub enum Gr {
 pub enum Msg {
     Nop, Tick, KeepTabs, Quit, FocusNow, Released
     Home, PickConn(u64), OpenProfile(str), NewProfile, EditProfile(str), CloneProfile(str), RemoveProfile(str), CloseConn, Reconnect, OpenFile
-    Field(FormField, str), PickEngine(u64), PickColor(u64), FlipTls, FlipReadOnly, FlipCreate, FormBrowse, FormTest, FormSave(bool)
+    Field(FormField, str), PickEngine(u64), PickColor(u64), FlipTls, FlipSsh, FlipReadOnly, FlipCreate, FormBrowse(FormField), FormTest, FormSave(bool)
     Dismiss, Yes, OpenMenu(Menu), PickMenu(u64), HeadMenu(f32, f32, f32), FieldMenu(u64, f32, f32), ConnMenu(u64, f32, f32), EditorMenu { line: u64, col: u64, x: f32, y: f32 }
     PickSide(u64), Search(str), OpenObject(u64), PickSchema(str), Refresh, SideDrag(f32)
     PickTab(u64), CloseTab(u64), CloseOthers(u64), NewQuery, StepTab(i64)
@@ -190,7 +192,7 @@ pub enum Fx {
     KeepTabs { quit: bool }
     KeepPassword { id: str, password: str }
     LoadPassword { id: str }
-    ChooseFile { form: bool }
+    ChooseFile { into: Option<FormField> }
     WriteFile { name: str, ext: str, text: str }
     Quit
 }

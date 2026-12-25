@@ -10,8 +10,9 @@ Fixes go into the next release. Older versions aren't patched.
 
 - **Passwords** are stored in the macOS Keychain, not in Vein's settings file.
 - **The settings file is plain text.** It holds your connections, saved queries and last 500 queries, including any secret typed into one.
-- **MySQL and MariaDB connections are not encrypted.** Anyone on the network path can read or change the traffic. Use them on your own machine or through an SSH tunnel.
-- **PostgreSQL connections are only encrypted with Require TLS on.** The server's certificate is then checked. The TLS code comes from Blood and has not been audited.
+- **Connections are not encrypted by default.** Without Require TLS or an SSH tunnel, anyone on the network path can read or change the traffic.
+- **Require TLS** always checks the server's certificate and host name, and never falls back to an unencrypted connection. The TLS code comes from Blood and has not been audited.
+- **An SSH tunnel** runs the Mac's `/usr/bin/ssh`, which refuses a server it doesn't know. It encrypts the way to the SSH server, not from there to the database. The tunnel ends in a socket under `/tmp` that only your user can open, and closes with the connection.
 - **The app isn't notarized** or signed with a developer certificate.
 
 ## The MCP server

@@ -7,6 +7,7 @@ pub fn scenario(name: str) -> Vec<str> {
     match name {
         "home" => []
         "form" => ["form"]
+        "tunnel" => ["form", "tunnel"]
         "empty" => ["open"]
         "table" => ["open", "orders", "pick"]
         "edit" => ["open", "orders", "edits"]
@@ -43,6 +44,7 @@ pub fn script(s: State, part: str) -> Vec<Msg> {
         "second" => [.OpenProfile(s.saved.profiles[1].id.clone())]
         "refused" => [.OpenProfile(s.saved.profiles[2].id.clone())]
         "form" => [.NewProfile, .PickEngine(1), .Field(.Name, "Production"), .Field(.User, "app"), .Field(.Password, "hunter2"), .PickColor(3), .FlipReadOnly]
+        "tunnel" => [.Field(.Host, "db.internal"), .FlipTls, .FlipSsh, .Field(.SshHost, "bastion.example.com"), .Field(.SshUser, "deploy")]
         "pick" => [click(4, 260.0, 1), .FlipInspector]
         "edits" => [click(2, 330.0, 1), .PasteCell("refunded"), click(5, 200.0, 1), .DeleteRows, .AddRow, .PasteCell("9001"), click(3, 330.0, 1), .EditCell]
         "filter" => [.FlipFilters, .FilterCol(0, "status"), .FilterText(0, "ship"), .AddFilter, .FilterCol(1, "total"), .FilterOp(1, 4), .FilterText(1, "100"), .ApplyFilters, .SortCol(4)]

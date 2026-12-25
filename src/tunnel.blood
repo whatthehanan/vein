@@ -1,0 +1,114 @@
+/// SSH tunnels, through the Mac's own `ssh`. Your keys, agent, known hosts and ~/.ssh/config all apply.
+/// Each connection has its own `ssh`, which listens on a socket only you can open.
+namespace vein
+
+priv const TUNNEL_WAIT_NS: u64 = 30_000_000_000
+priv const TUNNEL_GONE: str = "vein-ssh-ended "
+
+pub linear struct Tunnel {
+    pub id: u64
+    priv child: std.sys.PipeChild
+    /// What ssh has said so far.
+    priv said: std.bytes.Bytes
+}
+
+/// Runs ssh, and stops it once our end of stdin closes. That happens even if Vein crashes.
+/// VEIN_SSH_CONFIG replaces ~/.ssh/config, for tests.
+priv const TUNNEL_SH: str = "d=\"$$1\"; shift; umask 077; mkdir \"$$d\" 2>&1 || { echo \"vein-ssh-ended 1\"; exit 1; }; exec 3<&0; /usr/bin/ssh $${VEIN_SSH_CONFIG:+-F \"$$VEIN_SSH_CONFIG\"} \"$$@\" </dev/null 2>&1 3<&- & p=$$!; ( read x <&3; kill $$p; rm -f \"$$d/s\"; rmdir \"$$d\" ) >/dev/null 2>&1 & w=$$!; wait $$p; c=$$?; kill $$w; rm -f \"$$d/s\"; rmdir \"$$d\"; echo \"vein-ssh-ended $$c\""
+
+/// The folder that holds one tunnel's socket. It must not exist yet, and only its owner can look inside.
+/// A socket's path has to stay under 104 bytes, which rules out longer places.
+priv fn tunnel_dir(id: u64) -> str { "/tmp/vein-$id" }
+
+/// What's wrong with the SSH settings, or "".
+pub fn ssh_problem(p: Profile) -> str {
+    if !p.ssh || p.engine is .Sqlite { return "" }
+    let h = p.ssh_host.trim()
+    if h.is_empty() { return "Enter the SSH server's host name." }
+    // ssh would take a leading dash for an option.
+    if h.starts_with("-") || h.contains(" ") || h.contains("\t") { return "\"$h\" isn't an SSH host name." }
+    if p.host.trim().contains(" ") { return "\"${p.host}\" isn't a host name." }
+    if !p.ssh_port.trim().is_empty() {
+        let n = std.num.parse_u64(p.ssh_port.trim()) ?? 0
+        if n == 0 || n > 65535 { return "The SSH port must be a number from 1 to 65535." }
+    }
+    ""
+}
+
+/// The arguments for ssh. It expands a leading ~ in the key's path itself.
+pub fn ssh_args(p: Profile, sock: str) -> Vec<str> {
+    let a: Vec<str> = ["-N", "-T"]
+    // Never ask on a terminal nobody sees, and never hand the tunnel to a shared connection that outlives us.
+    for o in ["BatchMode=yes", "ConnectTimeout=15", "ServerAliveInterval=15", "ServerAliveCountMax=4", "ControlMaster=no", "ControlPath=none", "RemoteCommand=none", "ExitOnForwardFailure=no"] { a.push("-o"); a.push(o.clone()) }
+    if !p.ssh_port.trim().is_empty() { a.push("-p"); a.push(p.ssh_port.trim().clone()) }
+    if !p.ssh_user.trim().is_empty() { a.push("-l"); a.push(p.ssh_user.trim().clone()) }
+    if !p.ssh_key.trim().is_empty() { a.push("-i"); a.push(p.ssh_key.trim().clone()); a.push("-o"); a.push("IdentitiesOnly=yes") }
+    let h = p.host.trim()
+    a.push("-L")
+    a.push("$sock:${if h.contains(":") && !h.starts_with("[") { "[$h]" } else { h.clone() }}:${p.port_or_default()}")
+    a.push(p.ssh_host.trim().clone())
+    a
+}
+
+/// ssh's own words, plus what to do about the common ones.
+pub fn ssh_why(said: str) -> str {
+    let lines = [l.trim().clone() for l in said.lines() if !l.trim().is_empty() && !l.starts_with(TUNNEL_GONE) && !l.starts_with("** ") && !l.starts_with("Warning: Permanently added")]
+    let text = std.text.join(lines, "\n")
+    let tip = if text.contains("IDENTIFICATION HAS CHANGED") { "The SSH server's key isn't the one your Mac remembers. Find out why before you connect." }
+        else if text.contains("Host key verification failed") { "Your Mac doesn't know this SSH server yet. Connect to it once with ssh in Terminal, check its key, then try again." }
+        else if text.contains("Permission denied") { "Vein can't type an SSH password or a key's passphrase. Use a key, and add it with ssh-add if it has a passphrase." }
+        else { "" }
+    let head = if text.is_empty() { "The SSH tunnel didn't open." } else { "The SSH tunnel didn't open: $text" }
+    if tip.is_empty() { head } else { "$head\n$tip" }
+}
+
+/// Starts ssh and returns once its socket answers.
+pub fn tunnel_open(p: Profile) -> Tunnel needs { DbSys } fails { DbError } {
+    let bad = ssh_problem(p)
+    if !bad.is_empty() { fail DbError { message: bad } }
+    let fresh = std.sys.Random.bytes(8) catch { _ => fail DbError { message: "macOS returned no random bytes, so the SSH tunnel can't be opened." } }
+    let id: u64 = 0
+    for i in 0..8u64 { id = (id << 8) | fresh[i].to_u64() }
+    let dir = tunnel_dir(id)
+    let cmd = std.sys.command("/bin/sh")
+    for a in ["-c", TUNNEL_SH, "vein-ssh", dir.clone()] { std.sys.arg(mut cmd, a) }
+    for a in ssh_args(p, "$dir/s") { std.sys.arg(mut cmd, a) }
+    let child = std.sys.spawn_stdin(cmd) catch { e => fail DbError { message: "Couldn't start ssh: $e" } }
+    let t = Tunnel { id, child: move child, said: std.bytes.Bytes.new() }
+    let until = std.sys.Clock.now() + TUNNEL_WAIT_NS
+    loop {
+        let up = try { let fd = std.sys.Unix.connect("$dir/s")?; std.sys.Net.close_quiet(move fd); true } catch { _ => false }
+        if up { return t }
+        t.listen(50_000_000)
+        let said = std.text.from_utf8_lossy(t.said.view_of())
+        if said.contains(TUNNEL_GONE) || std.sys.Clock.now() > until {
+            tunnel_close(move t)
+            fail DbError { message: ssh_why(if said.trim().is_empty() { "ssh gave no answer within 30 seconds." } else { said }) }
+        }
+    }
+}
+
+/// Takes in what ssh says within `ns`.
+priv fn Tunnel.listen(mut t: Tunnel, ns: u64) needs { DbSys } {
+    let n = t.child.read_within(mut t.said, ns) catch { _ => 1 }
+    // At the end of the output there's nothing to wait for.
+    if n == 0 { std.sys.Clock.sleep(std.time.nanos(ns)) }
+}
+
+/// Opens one more stream to the database through a tunnel that is already up.
+pub fn tunnel_dial(id: u64) -> std.os.Fd needs { DbSys } fails { DbError } {
+    std.sys.Unix.connect("${tunnel_dir(id)}/s") catch { _ => fail DbError { message: "The SSH tunnel has closed." } }
+}
+
+/// Why nothing came back through the tunnel, or "" when ssh had no complaint.
+pub fn Tunnel.complaint(mut t: Tunnel) -> str needs { DbSys } {
+    t.listen(200_000_000)
+    let said = std.text.from_utf8_lossy(t.said.view_of())
+    if said.contains("open failed") { "The SSH server couldn't reach the database: ${said.trim()}" } else { "" }
+}
+
+pub fn tunnel_close(move t: Tunnel) needs { DbSys } {
+    let Tunnel { child, .. } = move t
+    child.close_stdin()
+    let _ = try std.sys.PipeChild.close_exit(move child)
+}

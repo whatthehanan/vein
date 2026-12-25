@@ -70,7 +70,7 @@ pub fn update(mut s: State, move m: Msg, mut fx: Vec<Fx>) {
             let given: Option<str> = if s.conns[c].password.is_empty() { .None } else { .Some(s.conns[c].password.clone()) }
             fx.push(.Connect { slot: s.conns[c].slot, gen: s.conns[c].gen, profile: s.conns[c].profile.clone(), password: given, create: false })
         }
-        .OpenFile => { s.overlay = .None; fx.push(.ChooseFile { form: false }) }
+        .OpenFile => { s.overlay = .None; fx.push(.ChooseFile { into: .None }) }
         .Field(f, v) => {
             s.form.note = ""
             match f {
@@ -81,20 +81,26 @@ pub fn update(mut s: State, move m: Msg, mut fx: Vec<Fx>) {
                 .User => s.form.profile.user = v.clone()
                 .Password => { s.form.password = v.clone(); s.form.touched = true }
                 .Database => s.form.profile.database = v.clone()
+                .Ca => s.form.profile.ca = v.clone()
+                .SshHost => s.form.profile.ssh_host = v.clone()
+                .SshPort => s.form.profile.ssh_port = v.clone()
+                .SshUser => s.form.profile.ssh_user = v.clone()
+                .SshKey => s.form.profile.ssh_key = v.clone()
             }
         }
         .PickEngine(i) => { s.form.profile.engine = match i { 0 => .Sqlite, 1 => .Mysql, _ => .Postgres }; s.form.note = "" }
         .PickColor(i) => { s.form.profile.color = i }
-        .FlipTls => { s.form.profile.tls = !s.form.profile.tls }
+        .FlipTls => { s.form.profile.tls = !s.form.profile.tls; s.form.note = "" }
+        .FlipSsh => { s.form.profile.ssh = !s.form.profile.ssh; s.form.note = "" }
         .FlipReadOnly => { s.form.profile.read_only = !s.form.profile.read_only }
         .FlipCreate => { s.form.create = !s.form.create }
-        .FormBrowse => fx.push(.ChooseFile { form: true })
+        .FormBrowse(f) => fx.push(.ChooseFile { into: .Some(f) })
         .FormTest => {
             s.form.note = form_problem(s.form)
             s.form.ok = false
             if s.form.note.is_empty() {
                 s.form.testing = true
-                fx.push(.Send { slot: SLOTS, req: .Test { profile: s.form.profile.clone(), password: s.form.password.clone() } })
+                fx.push(.Send { slot: SLOTS, req: .Test { profile: ready(s.form.profile, s.home), password: s.form.password.clone() } })
             }
         }
         .FormSave(go) => save_form(mut s, go, mut fx)
@@ -495,6 +501,16 @@ priv fn ask(mut s: State, c: u64, move req: Req, mut fx: Vec<Fx>) {
     fx.push(.Send { slot: s.conns[c].slot, req: move req })
 }
 
+/// A profile as it is saved: full paths, which the MCP server needs too.
+priv fn ready(p: Profile, home: str) -> Profile {
+    Profile { ca: full_path(p.ca, home), ssh_key: full_path(p.ssh_key, home), ..p.clone() }
+}
+
+priv fn full_path(path: str, home: str) -> str {
+    let t = path.trim()
+    if t.starts_with("~/") && !home.is_empty() { "$home${slice_text(t, 1, t.len())}" } else { t.clone() }
+}
+
 /// What keeps the form from being usable, or "".
 pub fn form_problem(f: Form) -> str {
     if f.profile.engine is .Sqlite { return if f.profile.path.trim().is_empty() { "Choose a database file." } else { "" } }
@@ -504,7 +520,9 @@ pub fn form_problem(f: Form) -> str {
         if n == 0 || n > 65535 { return "The port has to be a number from 1 to 65535." }
     }
     if f.profile.user.trim().is_empty() { return "Enter a user name." }
-    ""
+    let ca = f.profile.ca.trim()
+    if f.profile.tls && !ca.is_empty() && !ca.starts_with("/") && !ca.starts_with("~/") { return "Enter the CA file's full path." }
+    ssh_problem(f.profile)
 }
 
 /// The last part of a path, without its extension.
@@ -525,7 +543,7 @@ priv fn save_form(mut s: State, go: bool, mut fx: Vec<Fx>) {
     let f = s.form.clone()
     let bad = form_problem(f)
     if !bad.is_empty() { s.form.note = bad; s.form.ok = false; return }
-    let p = f.profile.clone()
+    let p = ready(f.profile, s.home)
     if p.name.trim().is_empty() { p.name = default_name(p) }
     if p.id.is_empty() { p.id = "c${s.epoch}-${s.id()}" }
     let found = false

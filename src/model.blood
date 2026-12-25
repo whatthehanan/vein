@@ -28,6 +28,14 @@ pub struct Profile {
     pub user: str = ""
     pub database: str = ""
     pub tls: bool = false
+    /// A PEM file with the CA to check the server's certificate against. Empty means the Mac's own.
+    pub ca: str = ""
+    /// Reach the server through ssh. `host` and `port` are then as the SSH server sees them.
+    pub ssh: bool = false
+    pub ssh_host: str = ""
+    pub ssh_port: str = ""
+    pub ssh_user: str = ""
+    pub ssh_key: str = ""
     pub read_only: bool = false
     pub color: u64 = 0
 }
@@ -37,7 +45,8 @@ pub fn Profile.target(p: Profile) -> str {
     if p.engine is .Sqlite { return p.path.clone() }
     let db = if p.database.is_empty() { "" } else { "/${p.database}" }
     let at = if p.user.is_empty() { "" } else { "${p.user}@" }
-    "${at}${p.host}:${p.port_or_default()}${db}"
+    let via = if p.ssh { " via ${p.ssh_host.trim()}" } else { "" }
+    "${at}${p.host}:${p.port_or_default()}${db}$via"
 }
 
 pub fn Profile.port_or_default(p: Profile) -> u64 {

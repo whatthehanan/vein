@@ -1,7 +1,7 @@
 /// One open database, whichever engine it is, and the catalog queries for each.
 namespace vein
 
-pub bundle DbSys = { SqliteSys, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live }
+pub bundle DbSys = { SqliteSys, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, std.sys.Unix.Live, std.sys.SystemFs, std.sys.SystemProcess }
 
 /// Exactly one of `db`, `my` and `pg` is in use, by engine. The vectors hold zero or one connection.
 pub linear struct Session {
@@ -9,11 +9,18 @@ pub linear struct Session {
     priv db: u64
     priv my: Vec<MyConn>
     priv pg: Vec<pg.Conn>
+    /// The tunnel this session opened, if it goes through one.
+    priv way: Vec<Tunnel>
 }
 
 /// What another thread needs to stop a running query.
 @derive(Copy)
-pub struct CancelKey { pub engine: Engine, pub id: u64 }
+pub struct CancelKey {
+    pub engine: Engine
+    pub id: u64
+    /// The open tunnel to use, or 0.
+    pub via: u64 = 0
+}
 
 priv fn pg_err(e: pg.Error) -> DbError {
     DbError { message: match e {
@@ -25,32 +32,53 @@ priv fn pg_err(e: pg.Error) -> DbError {
         }
         .Io(m) => "Network error: $m"
         .Auth(m) => "Authentication failed: $m"
-        .Tls(m) => "TLS error: $m"
+        .Tls(m) => tls_why(m)
         .Closed => "The server closed the connection."
         other => std.text.show(other)
     } }
 }
 
 pub fn session_open(p: Profile, password: str, create: bool) -> Session needs { DbSys } fails { DbError } {
-    let s = Session { engine: p.engine, db: 0, my: Vec.new_linear<MyConn>(), pg: Vec.new_linear<pg.Conn>() }
+    if !p.ssh || p.engine is .Sqlite { return session_over(p, password, create, 0)? }
+    let t = tunnel_open(p)?
+    let got = try session_over(p, password, create, t.id)
+    match move got {
+        .Ok(s) => { s.way.push_linear(move t); s }
+        .Err(e) => {
+            // Through a tunnel, a database that can't be reached looks like one that hangs up.
+            let why = t.complaint()
+            tunnel_close(move t)
+            fail DbError { message: if why.is_empty() { e.message.clone() } else { why } }
+        }
+    }
+}
+
+/// Connects directly, or through the open tunnel `via`.
+priv fn session_over(p: Profile, password: str, create: bool, via: u64) -> Session needs { DbSys } fails { DbError } {
+    let s = Session { engine: p.engine, db: 0, my: Vec.new_linear<MyConn>(), pg: Vec.new_linear<pg.Conn>(), way: Vec.new_linear<Tunnel>() }
     let bad: Option<DbError> = try {
         match p.engine {
             .Sqlite => s.db = sqlite_open(p.path, p.read_only, create)?
             .Mysql => {
-                if p.tls { fail DbError { message: "TLS isn't available for MySQL yet. Turn it off, or connect through an SSH tunnel." } }
-                s.my.push_linear(my_connect(p, password)?)
+                let fd = if via != 0 { tunnel_dial(via)? } else { dial(p.host.trim(), p.port_or_default().to_u16(), 8)? }
+                s.my.push_linear(my_connect(p, password, move fd)?)
                 // Vein escapes backslashes and quotes names with backticks, so pin the modes that change either.
                 must(mut s, "SET SESSION sql_mode = REPLACE(REPLACE(@@sql_mode, 'NO_BACKSLASH_ESCAPES', ''), 'ANSI_QUOTES', '')")?
                 if p.read_only { must(mut s, "SET SESSION TRANSACTION READ ONLY")? }
             }
             .Postgres => {
                 let cfg = pg.Config {
-                    host: p.host.clone(), port: p.port_or_default().to_u16(), user: p.user.clone(), password: password.clone()
+                    host: p.host.trim().clone(), port: p.port_or_default().to_u16(), user: p.user.clone(), password: password.clone()
                     database: if p.database.is_empty() { p.user.clone() } else { p.database.clone() }
+                    // The driver checks the certificate and its name here too.
                     sslmode: if p.tls { pg.SslMode.Require } else { pg.SslMode.Disable }
                     application_name: "Vein", connect_timeout_ms: 8000
                 }
-                let c = pg.connect(cfg) catch { e => fail pg_err(e) }
+                let roots = if p.tls { trust(p)? } else { tls.TrustStore.new() }
+                let c = if via != 0 {
+                    let fd = tunnel_dial(via)?
+                    pg.connect_with_stream_roots(cfg, pg.TcpTransport.new(move fd), move roots) catch { e => fail pg_err(e) }
+                } else { pg.connect_with_roots(cfg, move roots) catch { e => fail pg_err(e) } }
                 s.pg.push_linear(move c)
                 must(mut s, "SET standard_conforming_strings = on")?
                 if p.read_only { must(mut s, "SET default_transaction_read_only = on")? }
@@ -67,10 +95,11 @@ pub fn session_open(p: Profile, password: str, create: bool) -> Session needs { 
 }
 
 pub fn session_close(move s: Session) needs { DbSys } {
-    let Session { engine, db, my, pg: conns } = move s
+    let Session { engine, db, my, pg: conns, way } = move s
     if engine is .Sqlite && db != 0 { sqlite_close(db) }
     Vec.drain_with(move my) { move c => my_close(move c) }
     Vec.drain_with(move conns) { move c => pg.Conn.close(move c) }
+    Vec.drain_with(move way) { move t => tunnel_close(move t) }
 }
 
 pub fn Session.dead(s: Session) -> bool {
@@ -83,7 +112,7 @@ pub fn Session.dead(s: Session) -> bool {
 
 pub fn Session.cancel_key(s: Session) -> CancelKey {
     let id = match s.engine { .Sqlite => s.db, .Mysql => s.my[0].thread_id, .Postgres => s.pg[0].backend_pid().to_u64() }
-    CancelKey { engine: s.engine, id }
+    CancelKey { engine: s.engine, id, via: if s.way.len_linear() > 0 { s.way[0].id } else { 0 } }
 }
 
 priv fn pg_type(oid: u32) -> (str, Kind) {
@@ -358,7 +387,7 @@ priv fn pg_ddl(mut s: Session, schema: str, table: str) -> str needs { DbSys } {
 /// Stops the query running on another connection. SQLite is interrupted directly by the caller.
 pub fn cancel_remote(p: Profile, password: str, key: CancelKey) needs { DbSys } fails { DbError } {
     let plain = Profile { read_only: false, ..p.clone() }
-    let s = session_open(plain, password, false)?
+    let s = session_over(plain, password, false, key.via)?
     let r = s.run(if key.engine is .Mysql { "KILL QUERY ${key.id}" } else { "select pg_cancel_backend(${key.id})" }, 1)
     let err = r.error.clone()
     session_close(move s)
