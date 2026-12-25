@@ -54,6 +54,13 @@ fn perform(mut s: State, move first: Vec<Fx>, boxes: Vec<std.sync.Channel<Req>>,
                     update(mut s, if editor { .Editor(.Paste(text.clone()), w, h) } else { .PasteCell(text.clone()) }, mut fx)
                 }
                 .Persist => { let bad = store_saved(s.saved); if !bad.is_empty() { s.toast(bad, .Bad) } }
+                .KeepTabs { quit: leave } => {
+                    let bad = store_tabs(s.kept)
+                    s.kept_mark = s.tabs_mark()
+                    if bad.is_empty() { if leave { quit = true } }
+                    else if leave { s.overlay = .Confirm(Confirm { title: "Quit and lose your open queries?", body: "$bad", button: "Quit", then: .QuitAnyway }) }
+                    else { s.toast(bad, .Bad) }
+                }
                 .KeepPassword { id, password } => if !password_set(id, password) { s.toast("The Keychain didn't save the password. You'll be asked again next time.", .Bad) }
                 .LoadPassword { id } => if password_get(id) is .Some(pw) { s.form.password = pw.clone() }
                 .ChooseFile { form } => {
@@ -120,8 +127,10 @@ fn after(args: Vec<str>, flag: str) -> Option<str> {
 
 fn run(args: Vec<str>) -> u8 needs { AppSys, std.tasks.Tasks } {
     let (saved, note) = load_saved()
-    let s = State { saved: move saved }
+    let (kept, lost) = load_tabs()
+    let s = State { saved: move saved, kept: move kept }
     if !note.is_empty() { s.toast(note, .Bad) }
+    if !lost.is_empty() { s.toast(lost, .Bad) }
     let replies = std.sync.Channel.unbounded<Reply>()
     let sink = replies.sink()
     let boxes = Vec.new_linear<std.sync.Channel<Req>>()
@@ -158,6 +167,8 @@ fn window(mut s: State, boxes: Vec<std.sync.Channel<Req>>, replies: std.sync.Cha
             sh.on_close(.Quit)
             sh.on_quit(.Quit)
             if s.waiting() { sh.every("tick", std.time.millis(16), .Tick) }
+            // Typed SQL is on disk within seconds, so a crash or a forced quit doesn't lose it either.
+            if !shot && s.tabs_mark() != s.kept_mark { sh.every("tabs", std.time.millis(2000), .KeepTabs) }
         }, |_id, s, mut v| draw(s, mut v), |mut s, move m, mut cmds| {
             // A screenshot run ends by closing the window, and has nobody to ask about unsaved edits.
             if shot && m is .Quit { cmds.quit() } else { step(mut s, move m, mut cmds, boxes, replies, handle) }
