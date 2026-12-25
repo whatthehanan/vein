@@ -37,13 +37,17 @@ pub fn overlays(s: State, w: f32, h: f32, p: Pal, mut v: ui.View<Msg>) {
 
 /// A dialog in the middle of a dimmed window.
 priv fn sheet(mut v: ui.View<Msg>, wide: f32, w: f32, p: Pal, body: |mut ui.View<Msg>| -> ()) {
+    sheet_at(mut v, 92.0, wide, w, p, body)
+}
+
+priv fn sheet_at(mut v: ui.View<Msg>, top: f32, wide: f32, w: f32, p: Pal, body: |mut ui.View<Msg>| -> ()) {
     let dim = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.srgb(0, 0, 0, if p.dark { 0.5 } else { 0.28 })) })
     let card = v.style(ui.Style { pad: ui.Insets.all(20.0), ..floating(p, 13.0, true) })
     v.stack("sheet", ui.Box { h: .Fill, style: dim }) { mut v =>
         v.rect("back", ui.Box { h: .Fill })
         v.on_click(.Dismiss)
         v.decorative()
-        at(mut v, "place", (w - wide) / 2.0, 92.0) { mut v =>
+        at(mut v, "place", (w - wide) / 2.0, top) { mut v =>
             v.col("card", ui.Box { w: .Fixed(wide), gap: 12.0, style: card }) { mut v =>
                 v.key(.Escape, ui.Mods {}, .Dismiss)
                 body(mut v)
@@ -77,8 +81,12 @@ priv fn check(mut v: ui.View<Msg>, key: str, label: str, on: bool, p: Pal, move 
 priv fn form(s: State, w: f32, h: f32, p: Pal, mut v: ui.View<Msg>) {
     let f = s.form
     let q = f.profile
-    let _ = h
-    sheet(mut v, 480.0, w, p) { mut v => form_card(f, q, p, mut v) }
+    // Everything besides the fields: the title, the note, the buttons and the space between them.
+    let rest = 170.0f32
+    let tall = form_rows(q).to_f32() * 40.0 - 12.0
+    let top = clamp((h - tall - rest) / 2.0, 16.0, 92.0)
+    let room = h - top - rest
+    sheet_at(mut v, top, 480.0, w, p) { mut v => form_card(f, q, tall, room, p, mut v) }
 }
 
 /// A password field. What you type is covered by dots, and never shown.
@@ -265,6 +273,10 @@ priv fn port_field(q: Profile, p: Pal, mut v: ui.View<Msg>) {
     }
 }
 
+priv fn ssh_port_field(q: Profile, p: Pal, mut v: ui.View<Msg>) {
+    v.col("port", ui.Box { w: .Fixed(84.0) }) { mut v => input(mut v, "in", "SSH port", q.ssh_port, "22", false, p, |move x| .Field(.SshPort, move x)) }
+}
+
 priv fn color_dots(q: Profile, p: Pal, mut v: ui.View<Msg>) {
     for i in 0..COLORS {
         let on = q.color == i
@@ -311,8 +323,21 @@ priv fn palette_box(s: State, text: str, list: Vec<Entry>, pick: u64, from: u64,
     v.col("card", ui.Box { w: .Fixed(wide), style: card }) { mut v => palette_card(s, text, list, pick, from, show, p, mut v) }
 }
 
-priv fn form_card(f: Form, q: Profile, p: Pal, mut v: ui.View<Msg>) {
+/// How many rows of fields the form has.
+priv fn form_rows(q: Profile) -> u64 {
+    if q.engine is .Sqlite { return 5 }
+    8 + (if q.tls { 1 } else { 0 }) + (if q.ssh { 3 } else { 0 })
+}
+
+priv fn form_card(f: Form, q: Profile, tall: f32, room: f32, p: Pal, mut v: ui.View<Msg>) {
     txt(mut v, "t", if f.existing { "Edit connection" } else { "New connection" }, 15.0, ui.FACE_SEMIBOLD, p.text)
+    // The smallest window can't show every field at once.
+    if tall > room { v.scroll("fields", ui.Box { h: .Fixed(room), gap: 12.0, pad: ui.Insets { left: 0.0, top: 0.0, right: 10.0, bottom: 0.0 } }) { mut v => form_fields(f, q, p, mut v) } }
+    else { v.col("fields", ui.Box { gap: 12.0 }) { mut v => form_fields(f, q, p, mut v) } }
+    form_end(f, p, mut v)
+}
+
+priv fn form_fields(f: Form, q: Profile, p: Pal, mut v: ui.View<Msg>) {
     segments(mut v, "engine", ["SQLite", "MySQL", "PostgreSQL"], match q.engine { .Sqlite => 0, .Mysql => 1, .Postgres => 2 }, true, p, |i| .PickEngine(i))
     labeled(mut v, "name", "Name", p) { mut v =>
         input(mut v, "in", "Name", q.name, "Shown in the sidebar", false, p, |move x| .Field(.Name, move x))
@@ -321,11 +346,11 @@ priv fn form_card(f: Form, q: Profile, p: Pal, mut v: ui.View<Msg>) {
     if q.engine is .Sqlite {
         labeled(mut v, "path", "File", p) { mut v =>
             input(mut v, "in", "File", q.path, "/path/to/database.sqlite", false, p, |move x| .Field(.Path, move x))
-            btn(mut v, "pick", "Choose…", .Plain, p, .FormBrowse)
+            btn(mut v, "pick", "Choose…", .Plain, p, .FormBrowse(.Path))
         }
     } else {
         labeled(mut v, "host", "Host", p) { mut v =>
-            input(mut v, "in", "Host", q.host, "127.0.0.1", false, p, |move x| .Field(.Host, move x))
+            input(mut v, "in", "Host", q.host, if q.ssh { "As the SSH server sees it" } else { "127.0.0.1" }, false, p, |move x| .Field(.Host, move x))
             port_field(q, p, mut v)
         }
         labeled(mut v, "user", "User", p) { mut v => input(mut v, "in", "User", q.user, if q.engine is .Mysql { "root" } else { "postgres" }, false, p, |move x| .Field(.User, move x)) }
@@ -334,9 +359,33 @@ priv fn form_card(f: Form, q: Profile, p: Pal, mut v: ui.View<Msg>) {
     }
     labeled(mut v, "opts", "", p) { mut v =>
         check(mut v, "ro", "Read-only", q.read_only, p, .FlipReadOnly)
-        if q.engine is .Postgres { check(mut v, "tls", "Require TLS", q.tls, p, .FlipTls) }
+        if !(q.engine is .Sqlite) {
+            check(mut v, "tls", "Require TLS", q.tls, p, .FlipTls)
+            check(mut v, "ssh", "Use an SSH tunnel", q.ssh, p, .FlipSsh)
+        }
         if q.engine is .Sqlite { check(mut v, "new", "Create the file if it's missing", f.create, p, .FlipCreate) }
     }
+    if q.engine is .Sqlite { return }
+    if q.tls {
+        labeled(mut v, "ca", "CA file", p) { mut v =>
+            input(mut v, "in", "CA file", q.ca, "Empty for the ones your Mac trusts", false, p, |move x| .Field(.Ca, move x))
+            btn(mut v, "pick", "Choose…", .Plain, p, .FormBrowse(.Ca))
+        }
+    }
+    if q.ssh {
+        labeled(mut v, "shost", "SSH host", p) { mut v =>
+            input(mut v, "in", "SSH host", q.ssh_host, "Name, address or ~/.ssh/config entry", false, p, |move x| .Field(.SshHost, move x))
+            ssh_port_field(q, p, mut v)
+        }
+        labeled(mut v, "suser", "SSH user", p) { mut v => input(mut v, "in", "SSH user", q.ssh_user, "Optional", false, p, |move x| .Field(.SshUser, move x)) }
+        labeled(mut v, "skey", "SSH key", p) { mut v =>
+            input(mut v, "in", "SSH key", q.ssh_key, "Empty for ssh's own choice", false, p, |move x| .Field(.SshKey, move x))
+            btn(mut v, "pick", "Choose…", .Plain, p, .FormBrowse(.SshKey))
+        }
+    }
+}
+
+priv fn form_end(f: Form, p: Pal, mut v: ui.View<Msg>) {
     if !f.note.is_empty() {
         let c = if f.ok { p.green } else { p.red }
         let st = v.style(ui.Style { bg: .Some(c.with_alpha(0.12)), radius: 6.0, pad: ui.Insets.xy(10.0, 8.0) })

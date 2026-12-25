@@ -1,0 +1,99 @@
+/// Encrypted connections and SSH tunnels. The pure parts always run. The rest needs servers, see
+/// CONTRIBUTING.md: VEIN_TEST_CA is the CA file that signed their certificates, VEIN_TEST_SSH is
+/// "host:port:user:keyfile", and VEIN_TEST_MYSQL_FAR and VEIN_TEST_PG_FAR are databases only the SSH
+/// server can reach.
+namespace vein
+
+priv fn refusal(p: Profile, pw: str) -> str needs { DbSys } {
+    try { let s = session_open(p, pw, false)?; session_close(move s); "" } catch { e => e.message.clone() }
+}
+
+priv fn engine_trouble(p: Profile, pw: str) -> str needs { DbSys } {
+    try { check_engine(p, pw, false)?; "" } catch { e => e.message.clone() }
+}
+
+/// `p`, reached through the test SSH server.
+priv fn through_ssh(p: Profile) -> Option<Profile> needs { std.sys.Env } {
+    let .Some(v) = std.sys.Env.var("VEIN_TEST_SSH") else { return .None }
+    let f = v.split(":")
+    if f.len() < 4 { return .None }
+    .Some(Profile { id: "far", name: "Far", ssh: true, ssh_host: f[0].clone(), ssh_port: f[1].clone(), ssh_user: f[2].clone(), ssh_key: f[3].clone(), ..p.clone() })
+}
+
+test "ssh gets each setting as its own argument" {
+    let p = Profile { engine: .Mysql, host: "db.internal", ssh: true, ssh_host: "jump", ssh_user: "me; rm -rf ~", ssh_key: "~/.ssh/a key", ssh_port: "2222" }
+    let a = ssh_args(p, "/tmp/x/s")
+    assert a.contains("/tmp/x/s:db.internal:3306") && a.contains("me; rm -rf ~") && a.contains("~/.ssh/a key") && a.contains("2222")
+    assert a[a.len() - 1] == "jump"
+    assert ssh_args(Profile { host: "::1", port: "5", ..p.clone() }, "/s").contains("/s:[::1]:5")
+}
+
+test "an SSH host can't pass for an option" {
+    let p = Profile { engine: .Mysql, ssh: true, ssh_host: "jump" }
+    assert ssh_problem(p) == ""
+    for bad in ["", "-oProxyCommand=touch /tmp/x", "a b"] { assert ssh_problem(Profile { ssh_host: bad.clone(), ..p.clone() }) != "" }
+    assert ssh_problem(Profile { ssh_port: "70000", ..p.clone() }) != ""
+    // Left over from another engine, the setting means nothing for a file.
+    assert ssh_problem(Profile { engine: .Sqlite, ssh_host: "", ..p.clone() }) == ""
+}
+
+test "ssh's complaints say what to do" {
+    assert ssh_why("Host key verification failed.\nvein-ssh-ended 255").contains("once with ssh in Terminal")
+    assert ssh_why("tun@h: Permission denied (publickey).").contains("ssh-add")
+    assert !ssh_why("x\nvein-ssh-ended 255").contains("vein-ssh")
+}
+
+test "live: encrypted mysql and postgres" {
+    provide { LiveSys } {
+        if std.sys.Env.var("VEIN_TEST_CA") is .Some(ca) {
+            for (name, engine, shown) in [("VEIN_TEST_MYSQL_TLS", Engine.Mysql, "show status like 'Ssl_version'"), ("VEIN_TEST_PG_TLS", Engine.Postgres, "select 1, version from pg_stat_ssl where pid = pg_backend_pid()")] {
+                if live_profile(name, engine) is .Some((plain, pw)) {
+                    let p = Profile { tls: true, ca: ca.clone(), ..plain.clone() }
+                    assert engine_trouble(p, pw) == ""
+                    let s = session_open(p, pw, false)?
+                    let v = s.run(shown, 1).cell(0, 1)
+                    // More than one TLS record, both ways.
+                    let big = s.run("select length('${std.text.repeat("x", 300000)}'), repeat('y', 3000000)", 1)
+                    session_close(move s)
+                    assert v.starts_with("TLSv1.3")
+                    assert big.cell(0, 0) == "300000" && big.cell(0, 1).len() == 3000000
+                    assert refusal(Profile { ca: "", ..p.clone() }, pw).contains("isn't signed by anyone")
+                    // The same server by an address its certificate doesn't have.
+                    assert refusal(Profile { host: "0.0.0.0", ..p.clone() }, pw).contains("another host name")
+                    assert refusal(Profile { ca: "/nowhere.pem", ..p.clone() }, pw).contains("Couldn't read the CA")
+                    if engine is .Mysql { assert refusal(p, "wrong").contains("Access denied") }
+                }
+            }
+        }
+    }
+}
+
+test "live: through ssh" {
+    provide { LiveSys } {
+        for (name, engine) in [("VEIN_TEST_MYSQL_FAR", Engine.Mysql), ("VEIN_TEST_PG_FAR", Engine.Postgres)] {
+            if live_profile(name, engine) is .Some((plain, pw)) {
+                let .Some(p) = through_ssh(plain) else { return }
+                // Without the tunnel it can't be reached, so the rest proves the tunnel.
+                assert refusal(Profile { ssh: false, ..p.clone() }, pw) != ""
+                assert engine_trouble(p, pw) == ""
+                if std.sys.Env.var("VEIN_TEST_CA") is .Some(ca) { assert engine_trouble(Profile { tls: true, ca, ..p.clone() }, pw) == "" }
+                assert refusal(Profile { ssh_user: "nobody", ..p.clone() }, pw).contains("Permission denied")
+                assert refusal(Profile { ssh_host: "localhost", ..p.clone() }, pw).contains("doesn't know this SSH server")
+                assert refusal(Profile { port: "9", ..p.clone() }, pw).contains("couldn't reach the database")
+                if engine is .Mysql { assert refusal(p, "wrong").contains("Access denied") }
+            }
+        }
+    }
+}
+
+test "flow: editing and stopping through ssh" {
+    provide { FlowSys, std.tasks.Tasks = std.tasks.PoolTasks } {
+        for (name, engine, slow) in [("VEIN_TEST_MYSQL_FAR", Engine.Mysql, "select sleep(20)"), ("VEIN_TEST_PG_FAR", Engine.Postgres, "select pg_sleep(20)")] {
+            if live_profile(name, engine) is .Some((plain, pw)) {
+                let .Some(p) = through_ssh(plain) else { return }
+                assert rig(.Edits, p, pw) == ""
+                assert rig(.Stops(slow.clone()), p, pw) == ""
+            }
+        }
+    }
+}

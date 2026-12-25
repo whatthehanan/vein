@@ -3,7 +3,7 @@
 /// Each call opens its own read-only connection, so nothing carries over between calls.
 namespace vein
 
-bundle McpSys = { DbSys, std.sys.Env, std.sys.Fs, std.sys.Stdio, ui.desktop.CredentialHost }
+bundle McpSys = { DbSys, std.sys.Env, std.sys.Stdio, ui.desktop.CredentialHost }
 
 const MCP_TIMEOUT_NS: u64 = 30_000_000_000
 /// How long answers may still take once the client has closed our input.
@@ -206,7 +206,7 @@ priv fn mcp_reader(now: std.sync.Mutex<McpNow>, gate: std.sync.Mutex<u64>, jobs:
 
 /// Serves one client until it closes our input. The calls run on this thread because the Keychain
 /// isn't open to the others.
-pub fn mcp_main() -> u8 needs { McpSys, std.sys.Process, std.tasks.Tasks } {
+pub fn mcp_main() -> u8 needs { McpSys, std.tasks.Tasks } {
     let now = std.sync.Mutex.new(McpNow {})
     let gate = std.sync.Mutex.new(0u64)
     let jobs = std.sync.Channel.unbounded<McpJob>()

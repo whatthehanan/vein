@@ -96,6 +96,7 @@ Any client that can run a local (stdio) MCP server works. Give it this command:
 - **A window opens, or the client can't connect.** The installed Vein is older than 0.2.0, the first version with MCP support. Install the [latest release](https://github.com/whatthehanan/vein/releases/latest).
 - **macOS asks about the Keychain.** Choose Always Allow. It may ask again after an update or a rebuild, because the app isn't signed with a developer certificate.
 - **"Vein found no password for this connection."** Open the connection in Vein and save its password.
+- **"The SSH tunnel didn't open."** The server runs `ssh` the way Vein does. If the key has a passphrase, add it with `ssh-add` first.
 - **"No database selected."** Pass `schema`, or set a database on the connection.
 
 ## Protocol

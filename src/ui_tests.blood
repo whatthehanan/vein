@@ -164,3 +164,33 @@ test "the sidebar lists tables before views, and the best match first while sear
     c.search = "users"
     assert c.listed() == [3u64, 0]
 }
+
+/// Where the form's option row is, as `form` in view_over places it.
+priv fn options_y(q: Profile, h: f32) -> f32 {
+    let tall = form_rows(q).to_f32() * 40.0 - 12.0
+    clamp((h - tall - 170.0) / 2.0, 16.0, 92.0) + 20.0 + 30.0 + 7.0 * 40.0 + 6.0
+}
+
+test "the connection form turns TLS and a tunnel on, and asks for the SSH host" {
+    for h in [780.0f32, 520.0] {
+        let s = State {}
+        let fx: Vec<Fx> = []
+        for m in [Msg.NewProfile, .PickEngine(2), .Field(.User, "me"), .Field(.Host, "db")] { update(mut s, m.clone(), mut fx) }
+        let w = ui.Scene.open_in<Msg>(1, 8192, 1240.0, h)
+        let sh = ui.Window.headless(.Dark)
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        tap(mut w, mut s, 583.0, options_y(s.form.profile, h))
+        assert s.form.profile.tls
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        tap(mut w, mut s, 684.0, options_y(s.form.profile, h))
+        assert s.form.profile.ssh
+        update(mut s, .FormTest, mut fx)
+        assert s.form.note.contains("SSH server") && !s.form.testing
+        update(mut s, .Field(.SshHost, "jump"), mut fx)
+        update(mut s, .Field(.SshKey, "~/k"), mut fx)
+        s.home = "/Users/me"
+        update(mut s, .FormSave(false), mut fx)
+        assert s.saved.profiles[0].ssh && s.saved.profiles[0].ssh_key == "/Users/me/k"
+        assert s.overlay is .None
+    }
+}

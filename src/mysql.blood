@@ -1,4 +1,4 @@
-/// MySQL and MariaDB over TCP: the client/server protocol with text results.
+/// MySQL and MariaDB: the client/server protocol with text results.
 namespace vein
 
 priv const CLIENT_LONG_PASSWORD: u32 = 0x1
@@ -7,6 +7,7 @@ priv const CLIENT_FOUND_ROWS: u32 = 0x2
 priv const CLIENT_LONG_FLAG: u32 = 0x4
 priv const CLIENT_CONNECT_WITH_DB: u32 = 0x8
 priv const CLIENT_PROTOCOL_41: u32 = 0x200
+priv const CLIENT_SSL: u32 = 0x800
 priv const CLIENT_TRANSACTIONS: u32 = 0x2000
 priv const CLIENT_SECURE_CONNECTION: u32 = 0x8000
 priv const CLIENT_MULTI_RESULTS: u32 = 0x20000
@@ -16,7 +17,7 @@ priv const CHARSET_UTF8MB4: u8 = 45
 priv const BINARY_CHARSET: u64 = 63
 
 pub linear struct MyConn {
-    priv t: pg.TcpTransport
+    priv t: Link
     priv rx: std.bytes.Bytes
     priv at: u64
     priv seq: u8
@@ -68,24 +69,16 @@ priv fn pk_cstr(mut p: Pk, b: [u8]) -> str {
     s
 }
 
-priv fn net_err(e: pg.Error) -> DbError {
-    DbError { message: match e {
-        .Io(m) => "Network error: $m"
-        .Closed => "The server closed the connection."
-        other => std.text.show(other)
-    } }
-}
-
-priv fn MyConn.fill(mut c: MyConn, need: u64) needs { std.sys.Net } fails { DbError } {
+priv fn MyConn.fill(mut c: MyConn, need: u64) needs { std.sys.Net, std.sys.Poll } fails { DbError } {
     if c.at > 1048576 { c.rx.consume(c.at); c.at = 0 }
     while c.rx.len() - c.at < need {
-        let got = c.t.read_some(mut c.rx, 262144) catch { e => { c.dead = true; fail net_err(e) } }
+        let got = c.t.read_some(mut c.rx, 262144) catch { e => { c.dead = true; fail e } }
         if got == 0 { c.dead = true; fail DbError { message: "The server closed the connection." } }
     }
 }
 
 /// Reads one logical packet, joining 16 MB continuations.
-priv fn MyConn.read(mut c: MyConn) -> Vec<u8> needs { std.sys.Net } fails { DbError } {
+priv fn MyConn.read(mut c: MyConn) -> Vec<u8> needs { std.sys.Net, std.sys.Poll } fails { DbError } {
     let out: Vec<u8> = []
     loop {
         c.fill(4)?
@@ -101,7 +94,7 @@ priv fn MyConn.read(mut c: MyConn) -> Vec<u8> needs { std.sys.Net } fails { DbEr
     out
 }
 
-priv fn MyConn.write(mut c: MyConn, body: [u8]) needs { std.sys.Net } fails { DbError } {
+priv fn MyConn.write(mut c: MyConn, body: [u8]) needs { std.sys.Net, std.sys.Poll } fails { DbError } {
     let at: u64 = 0
     loop {
         let n = std.num.min(body.len() - at, 0xffffffu64)
@@ -110,7 +103,7 @@ priv fn MyConn.write(mut c: MyConn, body: [u8]) needs { std.sys.Net } fails { Db
         out.push_byte(c.seq)
         out.push_bytes(body[at..at + n])
         c.seq = c.seq.wrapping_add(1)
-        c.t.write_all(out.view_of()) catch { e => { c.dead = true; fail net_err(e) } }
+        c.t.write_all(out.view_of()) catch { e => { c.dead = true; fail e } }
         at += n
         if n < 0xffffff { break }
     }
@@ -224,7 +217,7 @@ pub fn oaep_encrypt(pem: str, msg: [u8], seed: [u8; 20]) -> Vec<u8> fails { DbEr
 }
 
 priv fn MyConn.authenticate(mut c: MyConn, password: str, move nonce: Vec<u8>, move plugin: str)
-    needs { std.sys.Net, std.sys.Random } fails { DbError } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { DbError } {
     loop {
         let b = c.read()?
         if b.len() == 0 { fail short() }
@@ -241,6 +234,13 @@ priv fn MyConn.authenticate(mut c: MyConn, password: str, move nonce: Vec<u8>, m
         }
         if b[0] != 0x01 || b.len() < 2 { fail short() }
         if b[1] == 0x03 { continue }
+        if b[1] == 0x04 && c.t.is_tls() {
+            // Full authentication. TLS already hides the password.
+            let pw: Vec<u8> = std.bytes.of_str(password)
+            pw.push(0)
+            c.write(pw)?
+            continue
+        }
         if b[1] == 0x04 {
             // Full authentication: send the password encrypted with the server's RSA key.
             c.write(b"\x02")?
@@ -259,7 +259,7 @@ priv fn MyConn.authenticate(mut c: MyConn, password: str, move nonce: Vec<u8>, m
     }
 }
 
-priv fn MyConn.handshake(mut c: MyConn, p: Profile, password: str) needs { std.sys.Net, std.sys.Random } fails { DbError } {
+priv fn MyConn.handshake(mut c: MyConn, p: Profile, password: str) needs { DbSys } fails { DbError } {
     let b = c.read()?
     if b.len() == 0 { fail short() }
     if b[0] == 0xff { fail my_error(b) }
@@ -286,11 +286,20 @@ priv fn MyConn.handshake(mut c: MyConn, p: Profile, password: str) needs { std.s
     let flags = CLIENT_LONG_PASSWORD | CLIENT_FOUND_ROWS | CLIENT_LONG_FLAG | CLIENT_PROTOCOL_41 | CLIENT_TRANSACTIONS
         | CLIENT_SECURE_CONNECTION | CLIENT_MULTI_RESULTS | CLIENT_PLUGIN_AUTH
     if !p.database.is_empty() { flags |= CLIENT_CONNECT_WITH_DB }
+    if p.tls { flags |= CLIENT_SSL }
     let o = std.bytes.Bytes.new()
     o.push_u32_le(flags)
     o.push_u32_le(0x40000000)
     o.push_byte(CHARSET_UTF8MB4)
     for _ in 0..23u64 { o.push_byte(0) }
+    if p.tls {
+        if caps & CLIENT_SSL.to_u64() == 0 { fail DbError { message: "The server doesn't offer encrypted connections. Turn on TLS there, or use an SSH tunnel instead." } }
+        // The login's first half asks for TLS. The whole login, with the user name, follows inside it.
+        c.write(o.view_of())?
+        // Anything already here came unprotected, so it can't be trusted as part of the TLS stream.
+        if c.rx.len() != c.at { fail short() }
+        c.t.secure(p.host, trust(p)?, 8_000_000_000)?
+    }
     o.push_str(p.user)
     o.push_byte(0)
     let auth = scramble(plugin, password, nonce)?
@@ -303,10 +312,9 @@ priv fn MyConn.handshake(mut c: MyConn, p: Profile, password: str) needs { std.s
     c.authenticate(password, move nonce, move plugin)?
 }
 
-pub fn my_connect(p: Profile, password: str) -> MyConn
-    needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random } fails { DbError } {
-    let t = pg.dial_tcp(p.host, p.port_or_default().to_u16(), 8000) catch { e => fail net_err(e) }
-    let c = MyConn { t: move t, rx: std.bytes.Bytes.new(), at: 0, seq: 0, thread_id: 0, dead: false, version: "" }
+/// Logs in over an open socket.
+pub fn my_connect(p: Profile, password: str, move fd: std.os.Fd) -> MyConn needs { DbSys } fails { DbError } {
+    let c = MyConn { t: link_over(move fd), rx: std.bytes.Bytes.new(), at: 0, seq: 0, thread_id: 0, dead: false, version: "" }
     let bad: Option<DbError> = try { c.handshake(p, password)?; .None } catch { e => .Some(e) }
     if bad is .Some(e) {
         let why = e.message.clone()
@@ -316,11 +324,11 @@ pub fn my_connect(p: Profile, password: str) -> MyConn
     c
 }
 
-pub fn my_close(move c: MyConn) needs { std.sys.Net } {
+pub fn my_close(move c: MyConn) needs { std.sys.Net, std.sys.Poll } {
     c.seq = 0
-    c.write(b"\x01") ?? ()
+    if !c.dead { c.write(b"\x01") ?? () }
     let MyConn { t, .. } = move c
-    pg.TcpTransport.close(move t)
+    link_close(move t)
 }
 
 priv fn my_type(t: u64, flags: u64, charset: u64) -> (str, Kind) {
@@ -358,7 +366,7 @@ priv fn my_ok(b: [u8]) -> MyDone fails { DbError } {
 }
 
 /// Reads one result; answers whether another follows.
-priv fn MyConn.result(mut c: MyConn, mut out: ResultSet, limit: u64) -> bool needs { std.sys.Net } fails { DbError } {
+priv fn MyConn.result(mut c: MyConn, mut out: ResultSet, limit: u64) -> bool needs { std.sys.Net, std.sys.Poll } fails { DbError } {
     let head = c.read()?
     if head.len() == 0 { fail short() }
     if head[0] == 0xff { fail my_error(head) }
@@ -413,7 +421,7 @@ priv fn MyConn.result(mut c: MyConn, mut out: ResultSet, limit: u64) -> bool nee
 }
 
 /// Runs one statement. A procedure that answers with several results keeps the last one.
-pub fn MyConn.run(mut c: MyConn, sql: str, limit: u64) -> ResultSet needs { std.sys.Net, std.sys.Clock } {
+pub fn MyConn.run(mut c: MyConn, sql: str, limit: u64) -> ResultSet needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let t0 = std.sys.Clock.now()
     let out = ResultSet { sql: sql.clone() }
     let bad: Option<DbError> = try {

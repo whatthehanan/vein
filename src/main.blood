@@ -9,7 +9,7 @@ pub extern service PointerSys {
     fn watch_right_clicks() = "vein_watch_right_clicks"
 }
 
-bundle AppSys = { DbSys, PointerSys, std.sys.Env, std.sys.Fs, std.sys.Process, ui.WindowHost, ui.desktop.Host, ui.desktop.CredentialHost }
+bundle AppSys = { DbSys, PointerSys, std.sys.Env, ui.WindowHost, ui.desktop.Host, ui.desktop.CredentialHost }
 
 /// The node each kind of focus lands on. These paths mirror the keys used in the views.
 fn focus_id(f: Focus) -> ui.Id {
@@ -22,7 +22,7 @@ fn focus_id(f: Focus) -> ui.Id {
         .Grid => tab.child("grid").child("area").child("body")
         .Cell => tab.child("grid").child("area").child("edit").child("cell")
         .Palette => root.child("palette").child("place").child("card").child("find").child("in").child("f")
-        .FormFirst => card.child("name").child("v").child("in").child("f")
+        .FormFirst => card.child("fields").child("name").child("v").child("in").child("f")
         .Value => card.child("box").child("editor").child("text")
         .SaveAs => card.child("name").child("f")
         .Search => app.child("side").child("in").child("top").child("find").child("f")
@@ -63,9 +63,13 @@ fn perform(mut s: State, move first: Vec<Fx>, boxes: Vec<std.sync.Channel<Req>>,
                 }
                 .KeepPassword { id, password } => if !password_set(id, password) { s.toast("The Keychain didn't save the password. You'll be asked again next time.", .Bad) }
                 .LoadPassword { id } => if password_get(id) is .Some(pw) { s.form.password = pw.clone() }
-                .ChooseFile { form } => {
-                    let got = try { ui.desktop.open_files(ui.desktop.OpenFileOptions { title: .Some("Open a SQLite database") })? } catch { _ => Option<Vec<str>>.None }
-                    if got is .Some(paths) { if paths.len() > 0 { if form { s.form.profile.path = paths[0].clone(); s.form.note = "" } else { open_path(mut s, paths[0], mut fx) } } }
+                .ChooseFile { into } => {
+                    let title = match into { .Some(.Ca) => "Choose the CA certificate", .Some(.SshKey) => "Choose the private key", _ => "Open a SQLite database" }
+                    let got = try { ui.desktop.open_files(ui.desktop.OpenFileOptions { title: .Some(title) })? } catch { _ => Option<Vec<str>>.None }
+                    if got is .Some(paths) { if paths.len() > 0 { match into {
+                        .Some(field) => update(mut s, .Field(field, paths[0].clone()), mut fx)
+                        .None => open_path(mut s, paths[0], mut fx)
+                    } } }
                 }
                 .WriteFile { name, ext, text } => {
                     let to = try { ui.desktop.save_file(ui.desktop.SaveFileOptions { title: .Some("Export"), default_name: .Some(name.clone()), allowed_extensions: [ext.clone()] })? } catch { _ => Option<str>.None }
@@ -128,7 +132,7 @@ fn after(args: Vec<str>, flag: str) -> Option<str> {
 fn run(args: Vec<str>) -> u8 needs { AppSys, std.tasks.Tasks } {
     let (saved, note) = load_saved()
     let (kept, lost) = load_tabs()
-    let s = State { saved: move saved, kept: move kept }
+    let s = State { saved: move saved, kept: move kept, home: std.sys.Env.var("HOME") ?? "" }
     if !note.is_empty() { s.toast(note, .Bad) }
     if !lost.is_empty() { s.toast(lost, .Bad) }
     let replies = std.sync.Channel.unbounded<Reply>()
@@ -180,7 +184,7 @@ fn window(mut s: State, boxes: Vec<std.sync.Channel<Req>>, replies: std.sync.Cha
 pub fn main() -> u8 {
     provide {
         SqliteSys, PointerSys, std.sys.SystemEnv, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live
-        std.sys.Random.Live, std.sys.TlsRoots.Live, std.sys.Dns.Live, std.os.Libc, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.KeychainSys
+        std.sys.Random.Live, std.sys.TlsRoots.Live, std.sys.Dns.Live, std.sys.Unix.Live, std.os.Libc, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.KeychainSys
         std.tasks.Tasks = std.tasks.PoolTasks
     } {
         provide { ui.desktop.Host.Live, ui.desktop.CredentialHost.Live } {

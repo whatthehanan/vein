@@ -2,7 +2,7 @@
 /// set: VEIN_TEST_MYSQL="host:port:user:password:database", VEIN_TEST_PG likewise.
 namespace vein
 
-bundle LiveSys = { DbSys, std.sys.Host }
+bundle LiveSys = { DbSys, std.sys.SystemEnv }
 
 priv fn live_profile(var: str, engine: Engine) -> Option<(Profile, str)> needs { std.sys.Env } {
     let .Some(v) = std.sys.Env.var(var) else { return .None }

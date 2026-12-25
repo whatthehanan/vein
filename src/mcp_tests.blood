@@ -1,7 +1,7 @@
 /// The MCP messages, the read-only check, and every tool against a real SQLite file.
 namespace vein
 
-bundle McpTestSys = { DbSys, std.sys.Host }
+bundle McpTestSys = { DbSys, std.sys.SystemEnv }
 
 priv fn modern(method: str, more: str) -> str {
     "{\"jsonrpc\":\"2.0\",\"id\":\"a\",\"method\":\"$method\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}}$more}}"
