@@ -104,6 +104,7 @@ Every click, key press and database reply becomes a message. `update` changes th
 | `theme` | Colors and shared building blocks |
 | `grid`, `browse` | Rows and staged edits, and the SQL for filters, sorting and pages |
 | `edit`, `sqltext`, `complete` | The editor's text, SQL parsing and formatting, autocomplete |
+| `alter` | The SQL that changes a table's columns and indexes |
 | `worker`, `session` | One thread per connection, and one interface over all the databases |
 | `link`, `tunnel` | TLS for MySQL, and SSH tunnels |
 | `sqlite`, `mysql` | Database drivers. PostgreSQL uses Blood's `pg` package from `session` |

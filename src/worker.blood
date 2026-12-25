@@ -15,6 +15,8 @@ pub enum Req {
     /// Reads a file to import. `table` is the one it goes into, or "" for a new one or a script.
     Look { path: str, csv: bool, schema: str, table: str }
     Import(Job)
+    /// Runs statements from `shape_sql`.
+    Reshape { tab: u64, info: TableInfo, stmts: Vec<str> }
     /// Ends the import that is running, and undoes it.
     StopImport
     Disconnect
@@ -37,6 +39,8 @@ pub enum Body {
     /// Bytes of the file that are done.
     ImportAt { bytes: u64 }
     Imported(Loaded)
+    ReshapeOn { key: CancelKey }
+    Reshaped { tab: u64, error: str }
     Tested { error: str }
     CancelFailed { error: str }
 }
@@ -121,6 +125,10 @@ priv fn serve(slot: u64, gen: u64, inbox: std.sync.Channel<Req>, out: std.sync.S
                 let info = TableInfo {}
                 if !table.is_empty() && found.error.is_empty() { try { info = describe(mut s, sc, table)? } catch { e => found.error = e.message.clone() } }
                 answer(out, slot, gen, .Looked { found: move found, info: move info })
+            }
+            .Reshape { tab, info, stmts } => {
+                let error = reshape_apart(mut s, profile, password, info, stmts, |key| answer(out, slot, gen, .ReshapeOn { key }))
+                answer(out, slot, gen, .Reshaped { tab, error })
             }
             .Import(j) => {
                 let stop = false

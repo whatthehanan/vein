@@ -340,9 +340,63 @@ priv fn update_tab(mut s: State, c: u64, t: u64, move m: Msg, mut fx: Vec<Fx>) {
             s.conns[c].tabs[t].grids[0].add_row(.Some(row), info)
         }
         .DeleteRows => if s.conns[c].tabs[t].grids[g].active && unlocked(mut s, c, t) { s.conns[c].tabs[t].grids[0].toggle_delete() }
-        .Discard => { s.conns[c].tabs[t].grids[0].discard(); s.conns[c].tabs[t].error = "" }
+        .Discard => if !s.conns[c].tabs[t].running || s.conns[c].tabs[t].shape is .None { s.conns[c].tabs[t].grids[0].discard(); s.conns[c].tabs[t].shape = .None; s.conns[c].tabs[t].error = "" }
+        .ColEdit(i) => if can_reshape(mut s, c, t) {
+            let x = s.conns[c].tabs[t].draft_shape(engine)
+            if i >= x.cols.len() { return }
+            if x.cols[i].gone { return }
+            s.column = x.cols[i].clone()
+            s.draft_note = ""
+            s.overlay = .Column { at: .Some(i) }
+            s.focus = .Some(.Column)
+        }
+        .ColNew => if can_reshape(mut s, c, t) {
+            s.column = ColDraft { ty: match engine { .Sqlite => "TEXT", .Mysql => "varchar(255)", .Postgres => "text" } }
+            s.draft_note = ""
+            s.overlay = .Column { at: .None }
+            s.focus = .Some(.Column)
+        }
+        .ColDrop(i) => if can_reshape(mut s, c, t) {
+            let x = s.conns[c].tabs[t].draft_shape(engine)
+            if i >= x.cols.len() { return }
+            if x.cols[i].was.is_empty() { let _ = x.cols.remove(i) ?? ColDraft {} } else { x.cols[i].gone = !x.cols[i].gone }
+            stage(mut s, c, t, move x)
+        }
+        .ColName(v) => s.column.name = v.clone()
+        .ColType(v) => s.column.ty = v.clone()
+        .ColDefault(v) => s.column.default = v.clone()
+        .ColNull => s.column.nullable = !s.column.nullable
+        .ColDone => if s.overlay is .Column { at } {
+            let place = at
+            let x = s.conns[c].tabs[t].draft_shape(engine)
+            if place is .Some(i) { if i < x.cols.len() { x.cols[i] = s.column.clone() } } else { x.cols.push(s.column.clone()) }
+            s.draft_note = shape_problem(x, s.conns[c].tabs[t].info, engine)
+            if !s.draft_note.is_empty() { return }
+            s.overlay = .None
+            stage(mut s, c, t, move x)
+        }
+        .IdxNew => if can_reshape(mut s, c, t) { s.index = IndexDraft {}; s.draft_note = ""; s.overlay = .Index; s.focus = .Some(.Column) }
+        .IdxDrop(i) => if can_reshape(mut s, c, t) {
+            let x = s.conns[c].tabs[t].draft_shape(engine)
+            if i >= x.indexes.len() { return }
+            if is_key_index(x.indexes[i].name, engine) { s.toast("This index belongs to a key of the table.", .Info); return }
+            if !x.indexes[i].was { let _ = x.indexes.remove(i) ?? IndexDraft {} } else { x.indexes[i].gone = !x.indexes[i].gone }
+            stage(mut s, c, t, move x)
+        }
+        .IdxName(v) => s.index.name = v.clone()
+        .IdxCols(v) => s.index.columns = v.clone()
+        .IdxUnique => s.index.unique = !s.index.unique
+        .IdxDone => if s.overlay is .Index {
+            let x = s.conns[c].tabs[t].draft_shape(engine)
+            x.indexes.push(s.index.clone())
+            s.draft_note = shape_problem(x, s.conns[c].tabs[t].info, engine)
+            if !s.draft_note.is_empty() { return }
+            s.overlay = .None
+            stage(mut s, c, t, move x)
+        }
         .Commit => {
             if s.conns[c].tabs[t].kind is .Query { update_tab(mut s, c, t, .SaveQuery, mut fx); return }
+            if s.conns[c].tabs[t].shape is .Some(_) { commit_shape(mut s, c, t); return }
             if s.conns[c].tabs[t].grids[0].editing { finish_draft(mut s, c, t, 0, 0) }
             if s.conns[c].tabs[t].grids[0].pending() == 0 || s.conns[c].tabs[t].running { return }
             let stmts = s.conns[c].tabs[t].grids[0].changes(s.conns[c].tabs[t].info, engine)
@@ -484,6 +538,41 @@ priv fn unlocked(mut s: State, c: u64, t: u64) -> bool {
     false
 }
 
+// ---- the structure of a table
+
+/// True when the structure can be changed; otherwise says why not.
+priv fn can_reshape(mut s: State, c: u64, t: u64) -> bool {
+    let why = s.conns[c].tabs[t].fixed(s.conns[c].profile.read_only)
+    if why.is_empty() { return true }
+    s.toast(why, .Info)
+    false
+}
+
+/// The staged shape, or the table as it is.
+pub fn Tab.draft_shape(t: Tab, engine: Engine) -> Shape { match t.shape { .Some(x) => x.clone(), .None => shape_of(t.info, engine) } }
+
+/// Keeps a shape, unless it is back to what the table already is.
+priv fn stage(mut s: State, c: u64, t: u64, move x: Shape) {
+    let same = x.changes(s.conns[c].tabs[t].info, s.conns[c].profile.engine) == 0
+    s.conns[c].tabs[t].error = ""
+    s.conns[c].tabs[t].shape = if same { .None } else { .Some(move x) }
+}
+
+/// Shows the statements, which run on a yes.
+priv fn commit_shape(mut s: State, c: u64, t: u64) {
+    if s.conns[c].tabs[t].running { return }
+    let engine = s.conns[c].profile.engine
+    let info = s.conns[c].tabs[t].info.clone()
+    let x = s.conns[c].tabs[t].draft_shape(engine)
+    let bad = shape_problem(x, info, engine)
+    if !bad.is_empty() { s.conns[c].tabs[t].error = bad; return }
+    let lost: Vec<str> = []
+    for k in x.cols { if k.gone { lost.push(k.was.clone()) } }
+    let body = if lost.len() == 0 { "These statements run together. If one fails, nothing is changed." }
+        else { "This deletes ${std.text.join(lost, ", ")} with everything in ${if lost.len() == 1 { "it" } else { "them" }}, and can't be undone. If a statement fails, nothing is changed." }
+    s.overlay = .Confirm(Confirm { title: "Change ${info.name} on ${s.conns[c].profile.name}?", body, button: if lost.len() == 0 { "Change table" } else { "Delete and change" }, then: .Reshape { tab: s.conns[c].tabs[t].id, stmts: shape_sql(info, x, engine) } })
+}
+
 // ---- connections
 
 priv fn connect(mut s: State, move p: Profile, password: Option<str>, create: bool, mut fx: Vec<Fx>) {
@@ -531,7 +620,7 @@ priv fn stop(mut s: State, c: u64, mut fx: Vec<Fx>) {
     if !(s.conns[c].phase is .Ready) || s.conns[c].queued == 0 { return }
     match s.conns[c].profile.engine {
         .Sqlite => fx.push(.Interrupt { db: s.conns[c].key.id })
-        _ => fx.push(.Send { slot: SLOTS, req: .Cancel { profile: s.conns[c].profile.clone(), password: s.conns[c].password.clone(), key: s.conns[c].key } })
+        _ => fx.push(.Send { slot: SLOTS, req: .Cancel { profile: s.conns[c].profile.clone(), password: s.conns[c].password.clone(), key: s.conns[c].side_job ?? s.conns[c].key } })
     }
 }
 
@@ -626,6 +715,16 @@ pub fn open_path(mut s: State, path: str, mut fx: Vec<Fx>) {
 /// Carries out something the person just confirmed.
 priv fn settle(mut s: State, move k: Pending, mut fx: Vec<Fx>) {
     match move k {
+        .Reshape { tab, stmts } => if s.cur is .Some(c) {
+            if tab_ix(s, c, tab) is .Some(t) {
+                if !(s.conns[c].phase is .Ready) { s.toast("Not connected. Press ⌘R to reconnect.", .Bad); return }
+                s.conns[c].tabs[t].running = true
+                s.conns[c].tabs[t].started = s.now
+                s.conns[c].tabs[t].error = ""
+                let info = s.conns[c].tabs[t].info.clone()
+                ask(mut s, c, .Reshape { tab, info: move info, stmts: move stmts }, mut fx)
+            }
+        }
         .Run { stmts } => if s.here() is .Some((c, t)) { start(mut s, c, t, move stmts, .Query, mut fx) }
         .Remove { id } => {
             for i in 0..s.conns.len() { if s.conns[i].profile.id == id { let was = s.cur; close_conn(mut s, i, mut fx); if was is .None { s.cur = .None }; break } }
@@ -1179,7 +1278,7 @@ pub fn on_reply(mut s: State, move r: Reply, mut fx: Vec<Fx>) {
     let found: Option<u64> = .None
     for i in 0..s.conns.len() { if s.conns[i].slot == r.slot && s.conns[i].gen == r.gen { found = .Some(i) } }
     let .Some(c) = found else { return }
-    if !(r.body is .Reconnected { .. } | .ImportOn { .. } | .ImportAt { .. }) && s.conns[c].queued > 0 { s.conns[c].queued -= 1 }
+    if !(r.body is .Reconnected { .. } | .ImportOn { .. } | .ImportAt { .. } | .ReshapeOn { .. }) && s.conns[c].queued > 0 { s.conns[c].queued -= 1 }
     match move r.body {
         .Connected { key, catalog } => {
             s.conns[c].phase = .Ready
@@ -1197,6 +1296,22 @@ pub fn on_reply(mut s: State, move r: Reply, mut fx: Vec<Fx>) {
         }
         .ImportOn { key } => s.importer.key = .Some(key)
         .ImportAt { bytes } => s.importer.at = bytes
+        .ReshapeOn { key } => s.conns[c].side_job = .Some(key)
+        .Reshaped { tab, error } => {
+            s.conns[c].side_job = .None
+            let .Some(t) = tab_ix(s, c, tab) else { return }
+            s.conns[c].tabs[t].running = false
+            if !error.is_empty() { s.conns[c].tabs[t].error = "Nothing was changed. $error"; return }
+            s.conns[c].tabs[t].shape = .None
+            s.conns[c].tabs[t].error = ""
+            // These may name columns that are gone.
+            s.conns[c].tabs[t].sort = Sort {}
+            s.conns[c].tabs[t].filters = []
+            s.conns[c].tabs[t].show_filters = false
+            s.toast("Changed ${s.conns[c].tabs[t].table}", .Good)
+            ask(mut s, c, .Catalog { schema: s.conns[c].schema() }, mut fx)
+            describe_tab(mut s, c, t, mut fx)
+        }
         .Imported(done) => on_imported(mut s, c, done, mut fx)
         .Reconnected { key } => { s.conns[c].key = key; s.toast("Reconnected to ${s.conns[c].profile.name}", .Good) }
         .Catalog { catalog } => s.conns[c].catalog = move catalog

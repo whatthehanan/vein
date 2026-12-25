@@ -247,3 +247,30 @@ test "nothing imports into a read-only connection" {
     assert fx.len() == 0 && s.overlay is .None
     for what in [MenuOf.Conn, MenuOf.Export] { for e in s.menu_entries(what) { assert !(e.msg is .Import(_, _)) } }
 }
+
+test "structure changes are staged by clicking, and can be taken back" {
+    let s = opened()
+    s.conns[0].tabs[0].info = TableInfo { name: "people", columns: [ColumnInfo { name: "id", ty: "integer", pk: true }, ColumnInfo { name: "name", ty: "text" }] }
+    s.conns[0].tabs[0].pane = .Structure
+    let w = ui.Scene.open_in<Msg>(1, 8192, 1240.0, 780.0)
+    let sh = ui.Window.headless(.Dark)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    // The second column's row, then its trash button.
+    tap(mut w, mut s, 400.0, 194.0)
+    assert s.overlay is .Column { .. } && s.column.name == "name"
+    let fx: Vec<Fx> = []
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    // Beside the dialog, which closes it.
+    tap(mut w, mut s, 1000.0, 600.0)
+    assert s.overlay is .None
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    tap(mut w, mut s, 1128.0, 194.0)
+    assert s.conns[0].tabs[0].dirty()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    tap(mut w, mut s, 1128.0, 194.0)
+    assert !s.conns[0].tabs[0].dirty()
+    s.conns[0].profile.read_only = true
+    update(mut s, .ColNew, mut fx)
+    update(mut s, .ColDrop(1), mut fx)
+    assert s.overlay is .None && !s.conns[0].tabs[0].dirty() && fx.len() == 0
+}
