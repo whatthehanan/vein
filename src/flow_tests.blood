@@ -213,6 +213,38 @@ test "flow: mysql read-only" {
     }
 }
 
+priv fn pg_profile() -> Option<(Profile, str)> needs { std.sys.Env } {
+    if live_profile("VEIN_TEST_PG", .Postgres) is .Some((p, pw)) { return .Some((Profile { id: "p", name: "P", ..p.clone() }, pw.clone())) }
+    .None
+}
+
+test "flow: postgres edits commit together or not at all" {
+    provide { FlowSys, std.tasks.Tasks = std.tasks.PoolTasks } {
+        if pg_profile() is .Some((p, pw)) {
+            let said = rig(.Edits, p, pw)
+            assert said == ""
+        }
+    }
+}
+
+test "flow: postgres stop, with another connection working" {
+    provide { FlowSys, std.tasks.Tasks = std.tasks.PoolTasks } {
+        if pg_profile() is .Some((p, pw)) {
+            let said = rig(.Stops("select pg_sleep(60)"), p, pw)
+            assert said == ""
+        }
+    }
+}
+
+test "flow: postgres read-only" {
+    provide { FlowSys, std.tasks.Tasks = std.tasks.PoolTasks } {
+        if pg_profile() is .Some((p, pw)) {
+            let said = rig(.Refuses, p, pw)
+            assert said == ""
+        }
+    }
+}
+
 test "one-line CREATE TABLE gets a line per column" {
     let x = roomy("CREATE TABLE orders(id INTEGER PRIMARY KEY, total DECIMAL(10,2) NOT NULL, note TEXT DEFAULT 'a, b', customer INTEGER);\n\nCREATE INDEX i ON orders(id, total);")
     assert x == "CREATE TABLE orders(\n  id INTEGER PRIMARY KEY,\n  total DECIMAL(10,2) NOT NULL,\n  note TEXT DEFAULT 'a, b',\n  customer INTEGER\n);\n\nCREATE INDEX i ON orders(id, total);"

@@ -134,9 +134,11 @@ pub fn kind_of(ty: str) -> Kind {
     if t.contains("json") { return .Json }
     if t.contains("bool") { return .Bool }
     if t.contains("blob") || t.contains("binary") || t.contains("bytea") { return .Blob }
+    // PostgreSQL's arrays and ranges are written as text, and so is money.
+    if t.ends_with("[]") || t.contains("range") || t == "money" { return .Text }
     if t.contains("interval") || t.contains("point") { return .Text }
     if t.contains("int") || t.contains("real") || t.contains("floa") || t.contains("doub")
-        || t.contains("dec") || t.contains("num") || t.contains("serial") || t.contains("money") { return .Number }
+        || t.contains("dec") || t.contains("num") || t.contains("serial") { return .Number }
     if t.contains("date") || t.contains("time") || t.contains("year") { return .Time }
     .Text
 }

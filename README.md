@@ -16,7 +16,7 @@ Vein is young, and so is the language it is written in. Keep backups, and turn o
 | --- | --- |
 | SQLite | Tested on every run of the test suite |
 | MySQL, MariaDB | Tested against MySQL 8.4 and MariaDB 11.7 |
-| PostgreSQL | Written, but **not yet tried against a real server** |
+| PostgreSQL | Tested against PostgreSQL 14, 17 and 18 |
 
 ## Install
 
@@ -138,7 +138,7 @@ Vein only connects to the databases you add. It has no telemetry and doesn't che
 
 ## Contributing
 
-Bug reports and pull requests are welcome. Trying Vein against a real PostgreSQL server would help most. [CONTRIBUTING.md](CONTRIBUTING.md) explains the code and the tests, and [SECURITY.md](SECURITY.md) how to report a vulnerability.
+Bug reports and pull requests are welcome. [CONTRIBUTING.md](CONTRIBUTING.md) explains the code and the tests, and [SECURITY.md](SECURITY.md) how to report a vulnerability.
 
 ## License
 

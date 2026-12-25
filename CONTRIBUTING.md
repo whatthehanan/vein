@@ -44,7 +44,7 @@ VEIN_HOME=/tmp/vein-dev build/Vein.app/Contents/MacOS/vein
 blood test src/*_tests.blood
 ```
 
-SQLite tests always run. The MySQL, MariaDB and PostgreSQL tests need a server, and **pass without checking anything** unless you point them at one. Use a throwaway database, because they create and drop tables named `vein_*`:
+SQLite tests always run. The MySQL, MariaDB and PostgreSQL tests need a server, and **pass without checking anything** unless you point them at one. Use a throwaway database, because they create and drop tables named `vein_*`, and a PostgreSQL schema named `vein_x`:
 
 ```bash
 export VEIN_TEST_MYSQL="host:port:user:password:database"
@@ -60,7 +60,13 @@ If you don't have a server, Docker can run one:
 docker run --rm -p 127.0.0.1:33971:3306 -e MYSQL_ROOT_PASSWORD=veintest -e MYSQL_DATABASE=vein mysql:8.4
 ```
 
-The variable for that one is `127.0.0.1:33971:root:veintest:vein`.
+The variable for that one is `127.0.0.1:33971:root:veintest:vein`. For PostgreSQL:
+
+```bash
+docker run --rm -p 127.0.0.1:33972:5432 -e POSTGRES_PASSWORD=veintest -e POSTGRES_DB=vein postgres:17
+```
+
+Its variable is `127.0.0.1:33972:postgres:veintest:vein`.
 
 ### See a screen without clicking
 
